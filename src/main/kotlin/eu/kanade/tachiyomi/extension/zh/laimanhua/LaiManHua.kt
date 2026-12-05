@@ -16,12 +16,13 @@ import okhttp3.Headers
 import okhttp3.Interceptor
 import okhttp3.Request
 import okhttp3.Response
+import okhttp3.HttpUrl.Companion.toHttpUrl
 import org.jsoup.Jsoup
 import org.jsoup.nodes.Document
 import rx.Observable
 import java.io.IOException
-import java.net.URI
-import java.net.URISyntaxException
+import java.net.URLDecoder
+import java.net.URLEncoder
 import java.nio.charset.Charset
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
@@ -345,157 +346,133 @@ class LaiManHua : HttpSource() {
         return MangasPage(mangas, false)
     }
 
-    // ------------------------------------------------------- 最新更新（可翻页）
+    // ------------------------------------------------------- 最新更新（站点单页）
 
-    // 实测：zaixian_recent.html 是单页静态文件（100 条，无分页控件、无「下一页」），
-    // 真正的分页入口是分类页 /kanmanhua/{cat}/{page}.html，每页 30 条，
-    // 且实测该分类页本身按「更新于」倒序（第 1-2 页为 09-16，第 3 页为 09-15）。
-    // 因此最新更新改走分类页翻页，遍历各分类以覆盖全站更新。
-    override fun latestUpdatesRequest(page: Int): Request {
-        val idx = (page - 1).coerceAtLeast(0)
-        val cat = LATEST_CATEGORIES[idx % LATEST_CATEGORIES.size]
-        val subPage = idx / LATEST_CATEGORIES.size + 1
-        return GET("$baseUrl/kanmanhua/$cat/$subPage.html", headers)
-    }
+    // 实测：zaixian_recent.html 是站点真正的最新更新页，按更新时间倒序列出 100 本；
+    // 每本的 a.video 指向作品，旁边的 a.red 指向最新章节。它是单页，无分页控件。
+    // 不能轮询分类页冒充最新更新：分类页更新滞后，且任一分类到底会提前终止整个列表。
+    override fun latestUpdatesRequest(page: Int): Request =
+        GET("$baseUrl/kanmanhua/zaixian_recent.html", headers)
 
     override fun latestUpdatesParse(response: Response): MangasPage {
         val document = parseBody(response)
-
-        val lis = document.select("div.dmList li")
-        if (lis.isEmpty()) {
-            return MangasPage(emptyList(), false)
+        val seen = LinkedHashSet<String>()
+        val mangas = document.select("div.updateList li").mapNotNull { li ->
+            // 只取作品链接；同 li 内的最新章节链接不能被当成作品。
+            val a = li.selectFirst("a.video[href]") ?: return@mapNotNull null
+            val path = stripDomain(a.attr("href"))
+            val title = a.attr("title").trim().ifEmpty { a.text().trim() }
+            if (path.isBlank() || title.isBlank() || !seen.add(path)) return@mapNotNull null
+            SManga.create().apply {
+                url = path
+                this.title = title
+                // 与榜单页相同，最新页的封面保存在 a.video 的 i 属性上。
+                thumbnail_url = normalizeThumb(a.attr("i"))
+            }
         }
-
-        val mangas = lis.mapNotNull { li ->
-            val a = li.selectFirst("dl dt a[href]") ?: return@mapNotNull null
-            val manga = SManga.create()
-            manga.url = stripDomain(a.attr("href"))
-            manga.title = a.attr("title").trim().ifEmpty { a.text().trim() }
-            // 实测：分类页封面在 p.cover img 的 src（与标题不在同一分支）
-            manga.thumbnail_url = normalizeThumb(
-                li.selectFirst("p.cover img")?.attr("src").orEmpty(),
-            )
-            manga
-        }
-
-        // 以站点自身是否提供「下一页」为准
-        val hasNext = document.select("a").any { it.text().contains("下一页") }
-        return MangasPage(mangas, hasNext)
+        return MangasPage(mangas, false)
     }
 
     // --------------------------------------- 分类筛选 + 风云榜（统一走 search）
 
     /**
-     * Mihon 插件标准契约：filter 只在 search 流程传入，且 filter 是「在结果集上过滤」的
-     * 语义。仿原站导航，两个维度并列直出：
-     *   - 「浏览视图」决定数据源（排行 / 分类），默认 state=0 即排行视图；
-     *   - 「漫画排行」「漫画分类」下拉在各自视图内过滤。
+     * Mihon 插件标准契约：filter 只在 search 流程传入。两个维度并列直出：
+     * 「浏览视图」决定数据源（排行 / 分类），对应下拉在各自视图内过滤。
      * 有搜索词时优先走搜索。
      *
-     * Mihon 标准做法：request 阶段把「本次浏览的是分类还是排行」记入 browsingCategory、
-     * 把榜单序号记入 rankIndexForParse，parse 阶段读同一标志分流，不依赖 URL 猜测，
-     * 避免并发或重定向导致解析错乱。
+     * 搜索上下文必须无共享状态：Mihon 会并发请求，响应也可能乱序或重试。
+     * 页码和首字母唯一确定字母页；关键词、榜单序号保存在 URL fragment 中随请求走，
+     * 不发送给服务器。解析只依赖自己的响应 URL，不读写另一请求的游标或缓存。
      */
     override fun searchMangaRequest(page: Int, query: String, filters: FilterList): Request {
         val mode = filters.filterIsInstance<BrowseModeFilter>().firstOrNull()?.state ?: MODE_RANK
         val rank = filters.filterIsInstance<RankFilter>().firstOrNull()?.state ?: 0
         val category = filters.filterIsInstance<CategoryFilter>().firstOrNull()?.state ?: 0
+        val safePage = page.coerceAtLeast(1)
 
         if (query.isBlank()) {
-            // 分类视图：走分类页 /kanmanhua/{cat}/{page}.html 翻页（每页 30 条）
             if (mode == MODE_CATEGORY) {
                 val path = CATEGORY_PATHS.getOrElse(category) { CATEGORY_PATHS[0] }
-                browsingCategory = true
-                return GET("$baseUrl/kanmanhua/$path/$page.html", headers)
+                return GET("$baseUrl/kanmanhua/$path/$safePage.html", headers)
             }
-            // 排行视图（默认）：zaixian_hit.html 单屏，不翻页
-            browsingCategory = false
-            rankIndexForParse = rank
-            return GET("$baseUrl/kanmanhua/zaixian_hit.html", headers)
+            // fragment 仅作本地上下文；OkHttp 不会把它发给站点。
+            return GET("$baseUrl/kanmanhua/zaixian_hit.html#rank=$rank", headers)
         }
 
-        // 有关键词：站点 /cse1/search/ 实测 405、/cse/search/ 404，官方搜索接口失效。
-        // 改用「字母索引页 + 标题包含」：/kanmanhua/{a-z}.html 收录该拼音首字母全部作品。
-        // 策略：首字拼音定位到对应字母页请求并解析；若无命中，后续页会遍历其余
-        // 已缓存字母页做跨字母模糊匹配，解决「搜中间词、首字母不同」的漏词问题。
-        browsingCategory = false
-        rankIndexForParse = -1
-        searchKeyword = query.trim()
-
-        val letter = pinyinInitial(query.trim().firstOrNull())
-        val indexLetter = letter ?: "a"
-        searchIndexLetter = indexLetter
-        return GET("$baseUrl/kanmanhua/$indexLetter.html", headers)
+        // 官方 /cse/search/ 已失效，改查 /kanmanhua/{a-z}.html 的全量标题索引。
+        // 首字母命中即停止；无命中时由 parse 报告 hasNextPage，Mihon 请求下一字母。
+        // 同一关键词的分页只在 26 个字母之间推进，不会反复请求同一页。
+        val keyword = query.trim()
+        val firstLetter = pinyinInitial(keyword.firstOrNull()) ?: "a"
+        // 首字母由关键词决定，偏移量由 Mihon 页码决定；重复请求页 N 永远得到页 N。
+        // 正常流程到 z 后 hasNextPage=false，不会再请求下面的结束标记。
+        val letterIndex = SEARCH_LETTERS.indexOf(firstLetter) + safePage - 1
+        val letter = if (letterIndex in SEARCH_LETTERS.indices) {
+            SEARCH_LETTERS[letterIndex].toString()
+        } else {
+            null
+        }
+        if (letter == null) {
+            return GET("$baseUrl/kanmanhua/zaixian_recent.html#search-exhausted", headers)
+        }
+        val encodedQuery = URLEncoder.encode(keyword, "UTF-8")
+        val url = ("$baseUrl/kanmanhua/$letter.html").toHttpUrl().newBuilder()
+            .encodedFragment("q=$encodedQuery")
+            .build()
+        return GET(url.toString(), headers)
     }
 
     override fun searchMangaParse(response: Response): MangasPage {
-        // Mihon 标准做法：request 阶段已把来源记入 browsingCategory / rankIndexForParse，
-        // parse 阶段据此分流，不依赖 URL 猜测。
-        if (!browsingCategory) {
-            // 榜单（单屏）：按选中序号取对应 div.allTop 块
-            val idx = if (rankIndexForParse >= 0) rankIndexForParse else 0
+        val requestUrl = response.request.url
+        val fragment = requestUrl.fragment.orEmpty()
+        if (fragment == "search-exhausted") return MangasPage(emptyList(), false)
+
+        if (requestUrl.encodedPath.endsWith("/kanmanhua/zaixian_hit.html")) {
+            val idx = fragment.removePrefix("rank=").toIntOrNull() ?: 0
             return MangasPage(parseRankBlock(parseBody(response), idx), false)
         }
 
         val document = parseBody(response)
-        val url = response.request.url.toString()
-
-        // 分类页 / 字母索引页共用同一套 DOM（div.dmList li）
-        // 实测结构：<li><p class="fl cover"><a class="pic"><img src="封面"></a></p>
-        //                <dl><dt><a href="/kanmanhua/xxx/" title="标题">…
-        // 封面与标题在不同分支，必须从整个 li 取，不能只取 dt a
-        val lis = document.select("div.dmList li")
-        if (lis.isNotEmpty()) {
-            val kw = searchKeyword
-            // 字母索引搜索分支：关键词非空
-            if (kw.isNotBlank()) {
-                // 把当前字母页的全量条目写入缓存（字母 -> 全部标题/url/封面）
-                val currentLetter = searchIndexLetter
-                val all = lis.mapNotNull { li ->
-                    val a = li.selectFirst("dl dt a[href]") ?: return@mapNotNull null
-                    val title = a.attr("title").trim().ifEmpty { a.text().trim() }
-                    if (title.isBlank()) return@mapNotNull null
-                    Triple(title, stripDomain(a.attr("href")),
-                        normalizeThumb(li.selectFirst("p.cover img")?.attr("src").orEmpty()))
-                }
-                searchCache[currentLetter] = all
-
-                // 先在当前字母页内匹配
-                val primary = all.filter { it.first.contains(kw, ignoreCase = true) }
-                if (primary.isNotEmpty()) {
-                    return MangasPage(primary.map { toSearchManga(it) }, false)
-                }
-
-                // 首字母页无命中：遍历其余已缓存字母页做跨字母模糊匹配
-                val expanded = searchCache.entries
-                    .filter { it.key != currentLetter }
-                    .flatMap { it.value }
-                    .filter { it.first.contains(kw, ignoreCase = true) }
-                return MangasPage(expanded.map { toSearchManga(it) }, false)
-            }
-
-            // 分类页：按原站 #pagerH 解析总页数，严格判断当前页之后是否还有内容。
-            // 站点在最后一页仍会渲染 pager（当前页变 <span>、无「下一页」链接），
-            // 因此不能只看「下一页」文本，必须结合请求页码与总页数。
-            val mangas = lis.mapNotNull { li ->
-                val a = li.selectFirst("dl dt a[href]") ?: return@mapNotNull null
-                val title = a.attr("title").trim().ifEmpty { a.text().trim() }
-                val manga = SManga.create()
-                manga.url = stripDomain(a.attr("href"))
-                manga.title = title
-                manga.thumbnail_url = normalizeThumb(
-                    li.selectFirst("p.cover img")?.attr("src").orEmpty()
-                )
-                manga
-            }
-            val currentPage = Regex("/(\\d+)\\.html$").find(url)?.groupValues?.get(1)?.toIntOrNull() ?: 1
-            val totalPages = parseTotalPages(document)
-            val hasNext = currentPage < totalPages
-            return MangasPage(mangas, hasNext)
+        val keyword = fragment.takeIf { it.startsWith("q=") }?.let {
+            // 构造时用 encodedFragment，因此这里得到未二次编码的 q=%xx；
+            // URLDecoder 同时处理 UTF-8 百分号编码与空格对应的 +。
+            URLDecoder.decode(it.removePrefix("q="), "UTF-8")
         }
 
+        // 分类页 / 字母索引页共用同一套 DOM（div.dmList li）。
+        // 关键词来自该响应自己的 URL，不能读取另一并发搜索留下的全局字段。
+        val lis = document.select("div.dmList li")
+        if (keyword != null) {
+            val currentLetter = requestUrl.encodedPath
+                .substringAfterLast('/').substringBeforeLast('.').lowercase()
+            val primary = parseMangaList(lis)
+                .filter { it.first.contains(keyword, ignoreCase = true) }
+
+            // 首字母页命中即结束；否则继续到下一字母，空结果页也必须保持 hasNextPage=true，
+            // 否则 Mihon 会在空白页停止。仅返回本页命中，绝不重复返回此前字母的缓存。
+            val hasNext = primary.isEmpty() &&
+                currentLetter.length == 1 && currentLetter[0] in 'a'..'y'
+            return MangasPage(primary.map { toSearchManga(it) }, hasNext)
+        }
+
+        if (lis.isNotEmpty()) {
+            val mangas = parseMangaList(lis).map { toSearchManga(it) }
+            val currentPage = Regex("/(\\d+)\\.html$").find(requestUrl.encodedPath)
+                ?.groupValues?.get(1)?.toIntOrNull() ?: 1
+            return MangasPage(mangas, currentPage < parseTotalPages(document))
+        }
         return MangasPage(emptyList(), false)
     }
+
+    /** 分类/字母索引条目的统一解析：标题、作品路径和封面必须来自同一个 li。 */
+    private fun parseMangaList(lis: org.jsoup.select.Elements): List<Triple<String, String, String>> =
+        lis.mapNotNull { li ->
+            val a = li.selectFirst("dl dt a[href]") ?: return@mapNotNull null
+            val title = a.attr("title").trim().ifEmpty { a.text().trim() }
+            val path = stripDomain(a.attr("href"))
+            if (title.isBlank() || path.isBlank()) return@mapNotNull null
+            Triple(title, path, normalizeThumb(li.selectFirst("p.cover img")?.attr("src").orEmpty()))
+        }
 
     /** 把缓存的三元组转成 SManga */
     private fun toSearchManga(item: Triple<String, String, String>): SManga {
@@ -567,21 +544,22 @@ class LaiManHua : HttpSource() {
      * 必须稳健：若 href 是绝对 URL 但域名与 baseUrl 不一致（缺 www、http 协议、
      * 站点换域名等），直接 removePrefix 会静默失败并返回完整 URL，拼上 baseUrl 后
      * 变成 `https://www.xxx.comhttps://yyy.com/...` 这种畸形地址，站点直接 400。
-     * 这里按 URI 解析取 path，任何绝对 URL 都能正确降级为相对路径。
+     * 用 OkHttp 按与最终请求一致的规则解析绝对 URL，避免 URI 接受畸形 IPv6。
      */
     private fun stripDomain(href: String): String {
         val raw = href.trim()
-        if (raw.isEmpty()) return raw
-        if (!raw.startsWith("http")) return raw
+        if (raw.isEmpty()) return ""
+        if (!raw.startsWith("http://", true) && !raw.startsWith("https://", true)) return raw
         return try {
-            val uri = URI(raw.replace(" ", "%20"))
-            buildString {
-                append(uri.path ?: return raw)
-                uri.query?.let { append('?').append(it) }
-                uri.fragment?.let { append('#').append(it) }
+            val uri = raw.toHttpUrl()
+            // 仅域名的链接没有作品路径，必须丢弃；解析失败同样返回空，不生成坏 URL。
+            if (uri.encodedPath == "/") "" else buildString {
+                append(uri.encodedPath)
+                uri.encodedQuery?.let { append('?').append(it) }
+                uri.encodedFragment?.let { append('#').append(it) }
             }
-        } catch (_: URISyntaxException) {
-            raw
+        } catch (_: IllegalArgumentException) {
+            ""
         }
     }
 
@@ -638,6 +616,11 @@ class LaiManHua : HttpSource() {
 
         private const val MODE_RANK = 0
         private const val MODE_CATEGORY = 1
+        private const val SEARCH_LETTERS = "abcdefghijklmnopqrstuvwxyz"
+
+        /** 精确主机或其下级子域；evilwww.laimanhua88.com 不能借后缀冒充本站。 */
+        private fun isSiteHost(host: String, siteHost: String): Boolean =
+            host == siteHost || host.endsWith(".$siteHost")
 
         // 章节号兜底正则的最小阈值：真实章节号是站点内部大 ID（实测亿级），
         // 分类分页末段是个位/十位小数字。>=100 可干净区分两者。
@@ -679,17 +662,6 @@ class LaiManHua : HttpSource() {
         )
 
         /**
-         * 最新更新翻页所用的分类序列。
-         * 实测这些分类页均按「更新于」倒序（第 1-2 页 09-16、第 3 页 09-15），
-         * 每页 30 条且提供「下一页」。
-         * 取 4 个覆盖面最广的分类轮流翻页：page 1..4 对应各分类第 1 页，
-         * page 5..8 对应各分类第 2 页，依此类推。
-         */
-        private val LATEST_CATEGORIES = arrayOf(
-            "rexue", "gedou", "kehuan", "shaonv",
-        )
-
-        /**
          * GB2312 一级汉字 -> 拼音首字母的分段边界（起始码, 字母）。
          * 由 pypinyin 对 0xB0A1-0xD7F9 逐字生成，共 61 段。
          * 用法：取第一个 code >= 起始码 的字母。
@@ -710,34 +682,6 @@ class LaiManHua : HttpSource() {
             0xD7B6 to 'z',
         )
     }
-
-    /** 记录本次榜单选择（仅在单次 search 流程内有效） */
-    @Volatile
-    private var rankIndexForParse: Int = 0
-
-    /**
-     * 标记本次 search 流程浏览的是「分类」（true，走分类页翻页）
-     * 还是「排行 / 搜索」（false，单屏或字母索引页）。
-     * Mihon 标准做法：request 阶段写入，parse 阶段读取同一标志分流。
-     */
-    @Volatile
-    private var browsingCategory: Boolean = false
-
-    /** 记录本次搜索关键词，供 searchMangaParse 做本地标题过滤 */
-    @Volatile
-    private var searchKeyword: String = ""
-
-    /** 记录本次搜索定位到的字母索引（a-z），用于区分搜索分支与分类分支 */
-    @Volatile
-    private var searchIndexLetter: String = "a"
-
-    /**
-     * 字母索引页缓存：字母 -> 该字母下全量 (标题, 相对路径, 封面)。
-     * 用于跨字母模糊匹配，解决「搜中间词、首字母不同」的漏词问题。
-     * 仅缓存已请求过的字母页，不做 26 页全量预取，避免首次搜索耗时过长。
-     * 线程安全：search 在单次流程内串行，但用 ConcurrentHashMap 防御并发刷新。
-     */
-    private val searchCache = ConcurrentHashMap<String, List<Triple<String, String, String>>>()
 
     /** 已探测可用的图片主机及探测时间 */
     @Volatile
@@ -786,7 +730,7 @@ class LaiManHua : HttpSource() {
     ) : Interceptor {
         override fun intercept(chain: Interceptor.Chain): Response {
             val req = chain.request()
-            return if (req.url.host.endsWith(siteHost)) {
+            return if (isSiteHost(req.url.host, siteHost)) {
                 chain.proceed(req)
             } else {
                 chain.proceed(
@@ -813,7 +757,7 @@ class LaiManHua : HttpSource() {
 
             // 页面请求值得多等一会儿；图片请求要走就快走，别把 dispatcher 槽位睡死。
             // 原来的 1s/2s 退避对所有 GET 生效，图片一多会把同主机并发全部占住。
-            val isPage = req.url.host.endsWith(siteHost)
+            val isPage = isSiteHost(req.url.host, siteHost)
             val maxRetries = if (isPage) PAGE_MAX_RETRIES else IMAGE_MAX_RETRIES
             val baseDelay = if (isPage) PAGE_BACKOFF_MS else IMAGE_BACKOFF_MS
 
