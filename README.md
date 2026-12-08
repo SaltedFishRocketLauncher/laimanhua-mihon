@@ -4,7 +4,7 @@
 
 # 来漫画 · Mihon 图源扩展
 
-laimanhua88.com 的备用漫源。主源章节加载不出来时，切到这里继续看。
+基于 laimanhua88.com 的 Mihon 图源，可作为其他漫源章节加载不出来时的备用源。
 
 ![version](https://img.shields.io/badge/dynamic/json?url=https%3A%2F%2Fraw.githubusercontent.com%2FSaltedFishRocketLauncher%2Flaimanhua-mihon%2Frepo%2Findex.min.json&query=%24%5B0%5D.version&label=version&color=F2B33D&style=flat-square)
 
@@ -27,8 +27,6 @@ https://raw.githubusercontent.com/SaltedFishRocketLauncher/laimanhua-mihon/repo/
 > 使用 `index.pb` 索引，旧版 `index.min.json` 不支持新版 Mihon。
 >
 > 更新时如提示签名冲突，先移除旧版本再安装。
-
-手动安装：[下载最新 APK](https://raw.githubusercontent.com/SaltedFishRocketLauncher/laimanhua-mihon/repo/apk/laimanhua-mihon-release.apk)
 
 ## 功能
 
