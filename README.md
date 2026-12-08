@@ -28,19 +28,6 @@ https://raw.githubusercontent.com/SaltedFishRocketLauncher/laimanhua-mihon/repo/
 >
 > 更新时如提示签名冲突，先移除旧版本再安装。
 
-## 功能
-
-- **浏览**：热门、最新、17 个分类、15 个榜单
-- **搜索**：按拼音首字母查站点字母索引
-- **详情**：标题、作者、封面、状态、更新时间
-- **阅读**：章节列表、`picTree` 图片解析、多图床容错
-
-## 已知限制
-
-- 搜索不是全文检索，按字母索引查找；跨首字母时可能需要继续翻页
-- 站点改版或 Cloudflare 挑战可能导致临时不可用
-- `raw.githubusercontent.com` 在部分网络环境下可能较慢
-
 ## 更新
 
 推送 `main` 后由 GitHub Actions 自动构建并更新 `repo` 索引。Mihon 下拉刷新扩展即可覆盖升级。
