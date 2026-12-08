@@ -1,18 +1,4 @@
-<div align="center">
-
-<img src="assets/icon.png" width="112" height="112" alt="来漫画 图标" />
-
-# 来漫画 · Mihon 图源扩展
-
-基于 laimanhua88.com 的 Mihon 图源，可作为其他漫源章节加载不出来时的备用源。
-
-![version](https://img.shields.io/badge/dynamic/json?url=https%3A%2F%2Fraw.githubusercontent.com%2FSaltedFishRocketLauncher%2Flaimanhua-mihon%2Frepo%2Findex.min.json&query=%24%5B0%5D.version&label=version&color=F2B33D&style=flat-square)
-
-个人自用 · 不保存漫画内容 · 自动构建
-
-</div>
-
----
+基于 laimanhua88.com 的 Mihon 图源，作为其他漫源章节加载不出来时的备用源。
 
 ## 安装
 
@@ -24,30 +10,12 @@ https://raw.githubusercontent.com/SaltedFishRocketLauncher/laimanhua-mihon/repo/
 
 回到 **浏览 → 扩展**，下拉刷新，找到「来漫画」安装。
 
-> 使用 `index.pb` 索引，旧版 `index.min.json` 不支持新版 Mihon。
->
-> 更新时如提示签名冲突，先移除旧版本再安装。
+> 使用 `index.pb` 索引；更新时如提示签名冲突，先移除旧版本再安装。
 
 ## 更新
 
-推送 `main` 后由 GitHub Actions 自动构建并更新 `repo` 索引。Mihon 下拉刷新扩展即可覆盖升级。
+Mihon 扩展列表下拉刷新即可。
 
-版本与改动见 [提交记录](https://github.com/SaltedFishRocketLauncher/laimanhua-mihon/commits/main)。
+## 说明
 
-## 构建
-
-<details>
-<summary>本地构建与版本规则</summary>
-
-```text
-versionCode = git rev-list --count HEAD
-versionName = 1.4.$versionCode
-```
-
-依赖 `extensions-lib 1.4.2.1`（RxJava API）。推送 `main` 自动构建 APK、生成索引并发布到 `repo` 分支。
-
-</details>
-
-## 免责声明
-
-本项目仅供个人学习与技术研究使用。所有漫画内容版权归原作者及原站点所有，请支持正版。
+个人自用，不保存漫画内容。漫画版权归原作者及原站点所有，请支持正版。
