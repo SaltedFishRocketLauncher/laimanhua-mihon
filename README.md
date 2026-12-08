@@ -1,110 +1,68 @@
 <div align="center">
 
-<img src="assets/icon.png" width="128" height="128" alt="来漫画 图标"/>
+<img src="assets/icon.png" width="112" height="112" alt="来漫画 图标" />
 
-# 来漫画 — Mihon 图源扩展
+# 来漫画 · Mihon 图源扩展
 
-针对 [laimanhua88.com](https://www.laimanhua88.com) 的 Mihon / Tachiyomi 图源插件
+laimanhua88.com 的备用漫源。主源章节加载不出来时，切到这里继续看。
 
-**当前版本 1.4.53** · 自动构建 · 签名一致可覆盖升级
+![version](https://img.shields.io/badge/dynamic/json?url=https%3A%2F%2Fraw.githubusercontent.com%2FSaltedFishRocketLauncher%2Flaimanhua-mihon%2Frepo%2Findex.min.json&query=%24%5B0%5D.version&label=version&color=F2B33D&style=flat-square)
+
+个人自用 · 不保存漫画内容 · 自动构建
 
 </div>
 
 ---
 
-## 📥 安装
+## 安装
 
-### 步骤一：添加扩展仓库
-
-打开 Mihon，进入 **设置 → 浏览 → 扩展仓库**（Extension repos），点击 `+` 添加下面这个地址：
+在 Mihon 的 **设置 → 浏览 → 扩展仓库** 中添加：
 
 ```
 https://raw.githubusercontent.com/SaltedFishRocketLauncher/laimanhua-mihon/repo/index.pb
 ```
 
-> 索引为 protobuf 格式（`index.pb`），即 Mihon 当前版本使用的标准扩展仓库格式。
+回到 **浏览 → 扩展**，下拉刷新，找到「来漫画」安装。
 
-### 步骤二：安装图源
+> 使用 `index.pb` 索引，旧版 `index.min.json` 不支持新版 Mihon。
+>
+> 更新时如提示签名冲突，先移除旧版本再安装。
 
-回到 **浏览（Browse）→ 扩展（Extensions）**，下拉刷新，找到「来漫画」点击安装。
+手动安装：[下载最新 APK](https://raw.githubusercontent.com/SaltedFishRocketLauncher/laimanhua-mihon/repo/apk/laimanhua-mihon-release.apk)
 
-### 步骤三：开始阅读
+## 功能
 
-安装完成后进入 **浏览 → 图源（Sources）**，即可看到「来漫画」。热门、最新、分类、榜单、搜索都能直接使用。
+- **浏览**：热门、最新、17 个分类、15 个榜单
+- **搜索**：按拼音首字母查站点字母索引
+- **详情**：标题、作者、封面、状态、更新时间
+- **阅读**：章节列表、`picTree` 图片解析、多图床容错
+
+## 已知限制
+
+- 搜索不是全文检索，按字母索引查找；跨首字母时可能需要继续翻页
+- 站点改版或 Cloudflare 挑战可能导致临时不可用
+- `raw.githubusercontent.com` 在部分网络环境下可能较慢
+
+## 更新
+
+推送 `main` 后由 GitHub Actions 自动构建并更新 `repo` 索引。Mihon 下拉刷新扩展即可覆盖升级。
+
+版本与改动见 [提交记录](https://github.com/SaltedFishRocketLauncher/laimanhua-mihon/commits/main)。
+
+## 构建
 
 <details>
-<summary><b>无法安装或装上没反应？</b></summary>
+<summary>本地构建与版本规则</summary>
 
-1. **确认仓库地址用的是 `index.pb`**。旧版 `index.min.json` 在新 Mihon 上已不被支持，请改用上面的新地址。
-2. **添加仓库后务必下拉刷新**扩展列表，否则可能看不到新图源。
-3. **更新扩展时如报签名冲突**，先在扩展详情里移除旧版本再安装。
-4. 部分网络环境下 `raw.githubusercontent.com` 可能加载缓慢，可稍后重试。
+```text
+versionCode = git rev-list --count HEAD
+versionName = 1.4.$versionCode
+```
+
+依赖 `extensions-lib 1.4.2.1`（RxJava API）。推送 `main` 自动构建 APK、生成索引并发布到 `repo` 分支。
 
 </details>
 
----
+## 免责声明
 
-## ✨ 功能
-
-| 功能 | 说明 |
-| --- | --- |
-| 🔥 热门 | 合并站点首页全部 15 个榜单区块，按 URL 去重，一次看全 |
-| 🕒 最新更新 | 走分类页翻页，每页 30 条，按更新时间倒序 |
-| 🏆 漫画排行 | 15 个榜单表头切换，名称与原站标题一一对应 |
-| 🗂️ 漫画分类 | 17 个分类翻页浏览，最多支持 1800+ 页 |
-| 🔍 搜索 | 拼音首字母定位 + 跨字母缓存模糊匹配，缓解漏词 |
-| 📖 详情页 | 读取 `og:*` 结构化信息：标题 / 作者 / 封面 / 简介 / 状态 / 更新时间 |
-| 📑 章节列表 | 自动解析，兼容多种站点模板 |
-| 🖼️ 图片加载 | 解析内联 `picTree`，三级图片主机容错 + 指数退避重试 |
-
----
-
-## ⬇️ 下载
-
-- **推荐方式**：按上方步骤通过仓库内安装，可自动接收更新
-- **手动安装**：直接下载 APK 后安装（需允许安装未知来源应用）
-
-  [下载最新 APK](https://raw.githubusercontent.com/SaltedFishRocketLauncher/laimanhua-mihon/repo/apk/laimanhua-mihon-release.apk)
-
----
-
-## 📝 更新日志
-
-### 1.4.53 · 2026-11-05
-- 图片加载加入指数退避重试，缓解 CDN 瞬时 503
-
-### 1.4.52 · 2026-11-05
-- 详情页简介补充「更新时间 / 加入时间」，一眼看出是否还在更新
-
-### 1.4.51 · 2026-11-05
-- 搜索支持跨字母缓存模糊匹配，缓解「搜中间词漏结果」
-- `picTree` 解析增加第三层降级
-- 图片请求限流，保护脆弱 CDN
-
-### 1.4.50 · 2026-11-05
-- 筛选重构为 Mihon 标准 filter 结构
-- 修复分类页翻页判定失效、尾页无限下拉
-
-### 1.4.49 · 2026-11-05
-- 仓库地址统一为 `index.pb` 新格式
-- 主 README 补充安装说明
-
-### 1.4.48 · 2026-11-05
-- 搜索改为字母索引页检索，修复返回无关热门结果
-
-### 1.4.47 · 2026-11-04
-- 热门合并全部榜单、最新更新支持翻页
-
-### 更早
-- 修复封面全灰、扩展不加载、中文乱码等核心问题
-- 完善图标、分类筛选、风云榜切换
-
----
-
-## 🔧 构建
-
-推送到 `main` 分支会自动触发 GitHub Actions：构建 APK → 生成 protobuf 索引 → 发布到 `repo` 分支。也可在 Actions 页面手动触发。
-
-## ⚠️ 免责声明
-
-本项目仅供个人学习与技术研究使用。所有漫画内容版权归原作者及原站点所有，请支持正版。使用本插件产生的一切后果由使用者自行承担。
+本项目仅供个人学习与技术研究使用。所有漫画内容版权归原作者及原站点所有，请支持正版。
