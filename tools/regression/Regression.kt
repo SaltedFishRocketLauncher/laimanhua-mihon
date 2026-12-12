@@ -1,0 +1,477 @@
+package eu.kanade.tachiyomi.extension.zh.laimanhua
+
+import eu.kanade.tachiyomi.source.model.FilterList
+import eu.kanade.tachiyomi.source.model.SManga
+import okhttp3.Call
+import okhttp3.Connection
+import okhttp3.Headers
+import okhttp3.Interceptor
+import okhttp3.Protocol
+import okhttp3.Request
+import okhttp3.Response
+import okhttp3.ResponseBody.Companion.toResponseBody
+import java.nio.charset.Charset
+import java.util.concurrent.TimeUnit
+
+/**
+ * JVM regression for LaiManHua.kt. No Android UI and no network:
+ * fixtures are saved GB18030 pages, stubs replace extensions-lib/android classes.
+ */
+object Regression {
+    private val gb18030: Charset = Charset.forName("GB18030")
+    private var passed = 0
+    private var failed = 0
+
+    private class Harness {
+        private val source = LaiManHua()
+
+        private fun invoke(name: String, types: Array<Class<*>>, vararg args: Any?): Any? =
+            LaiManHua::class.java.getDeclaredMethod(name, *types).apply { isAccessible = true }
+                .invoke(source, *args)
+
+        fun request(
+            page: Int,
+            query: String = "",
+            filters: FilterList = FilterList(),
+        ): Request = invoke(
+            "searchMangaRequest",
+            arrayOf(Int::class.javaPrimitiveType!!, String::class.java, FilterList::class.java),
+            page,
+            query,
+            filters,
+        ) as Request
+
+        fun parse(response: Response) = invoke(
+            "searchMangaParse",
+            arrayOf(Response::class.java),
+            response,
+        ) as eu.kanade.tachiyomi.source.model.MangasPage
+
+        fun latestRequest(page: Int) = invoke(
+            "latestUpdatesRequest",
+            arrayOf(Int::class.javaPrimitiveType!!),
+            page,
+        ) as Request
+
+        fun latestParse(response: Response) = invoke(
+            "latestUpdatesParse",
+            arrayOf(Response::class.java),
+            response,
+        ) as eu.kanade.tachiyomi.source.model.MangasPage
+
+        fun popularParse(response: Response) = invoke(
+            "popularMangaParse",
+            arrayOf(Response::class.java),
+            response,
+        ) as eu.kanade.tachiyomi.source.model.MangasPage
+
+        fun chaptersParse(response: Response) = invoke(
+            "chapterListParse",
+            arrayOf(Response::class.java),
+            response,
+        ) as List<eu.kanade.tachiyomi.source.model.SChapter>
+
+        fun pagesParse(response: Response) = invoke(
+            "pageListParse",
+            arrayOf(Response::class.java),
+            response,
+        ) as List<eu.kanade.tachiyomi.source.model.Page>
+
+        fun detailsParse(response: Response) = invoke(
+            "mangaDetailsParse",
+            arrayOf(Response::class.java),
+            response,
+        ) as SManga
+
+        fun strip(value: String) =
+            invoke("stripDomain", arrayOf(String::class.java), value) as String
+
+        fun readHtml(response: Response) =
+            invoke("readHtml", arrayOf(Response::class.java), response) as String
+
+        fun requestWithMode(page: Int, mode: Int, rank: Int = 0, category: Int = 0): Request {
+            val filters = invoke("getFilterList", emptyArray()) as FilterList
+            (filters[1] as eu.kanade.tachiyomi.source.model.Filter.Select<*>).state = mode
+            (filters[2] as eu.kanade.tachiyomi.source.model.Filter.Select<*>).state = rank
+            (filters[3] as eu.kanade.tachiyomi.source.model.Filter.Select<*>).state = category
+            return request(page, filters = filters)
+        }
+    }
+
+    /** Minimal OkHttp chain for the image-host fallback test. */
+    private class FakeChain(
+        private val req: Request,
+        private val handler: (Request) -> Response,
+    ) : Interceptor.Chain {
+        override fun request(): Request = req
+        override fun proceed(request: Request): Response = handler(request)
+        override fun connection(): Connection? = null
+        override fun call(): Call = throw UnsupportedOperationException("not used")
+        override fun connectTimeoutMillis(): Int = 0
+        override fun withConnectTimeout(timeout: Int, unit: TimeUnit): Interceptor.Chain = this
+        override fun readTimeoutMillis(): Int = 0
+        override fun withReadTimeout(timeout: Int, unit: TimeUnit): Interceptor.Chain = this
+        override fun writeTimeoutMillis(): Int = 0
+        override fun withWriteTimeout(timeout: Int, unit: TimeUnit): Interceptor.Chain = this
+    }
+
+    private fun response(
+        request: Request,
+        html: String,
+        code: Int = 200,
+        headers: Headers = Headers.Builder().build(),
+    ): Response = Response.Builder()
+        .request(request)
+        .protocol(Protocol.HTTP_1_1)
+        .code(code)
+        .message("TEST")
+        .headers(headers)
+        .body(html.toByteArray(gb18030).toResponseBody(null))
+        .build()
+
+    private fun check(name: String, block: () -> Unit) {
+        try {
+            block()
+            passed++
+            println("PASS $name")
+        } catch (t: Throwable) {
+            failed++
+            val cause = if (t is java.lang.reflect.InvocationTargetException) t.targetException else t
+            println("FAIL $name -> ${cause.javaClass.name}: ${cause.message}")
+            cause.stackTrace.take(4).forEach { println("  $it") }
+        }
+    }
+
+    /** Unwraps the InvocationTargetException introduced by reflection. */
+    private fun thrown(block: () -> Unit): Throwable {
+        try {
+            block()
+        } catch (t: Throwable) {
+            return if (t is java.lang.reflect.InvocationTargetException) t.targetException else t
+        }
+        throw AssertionError("expected an exception")
+    }
+
+    @JvmStatic
+    fun main(args: Array<String>) {
+        val live = java.io.File(args.getOrElse(0) { "." })
+        val category = live.resolve("live-category-1.html").readBytes().toString(gb18030)
+        val recent = live.resolve("live-recent.html").readBytes().toString(gb18030)
+        val detail = live.resolve("live-detail.html").readBytes().toString(gb18030)
+        val chapter = live.resolve("live-chapter.html").readBytes().toString(gb18030)
+        val rank = live.resolve("live-rank.html").readBytes().toString(gb18030)
+        val z = live.resolve("live-letter-z.html").readBytes().toString(gb18030)
+        val dLetter = live.resolve("live-letter-d.html").readBytes().toString(gb18030)
+        val filters = FilterList()
+
+        check("latest uses real recent page") {
+            val h = Harness()
+            require(h.latestRequest(1).url.toString().endsWith("/zaixian_recent.html"))
+            val p = h.latestParse(response(h.latestRequest(1), recent))
+            require(p.mangas.size == 100) { "size=${p.mangas.size}" }
+            require(p.mangas.first().title == "\u5355\u5237\u4e4b\u738b")
+            require(p.mangas.first().url == "/kanmanhua/danshuazhiwang/")
+            require(p.mangas.first().thumbnail_url!!.contains("miyeye.cn"))
+            require(!p.hasNextPage)
+        }
+        check("query and rank fragments stay out of HTTP target") {
+            val h = Harness()
+            val r = h.request(1, "\u6597\u7834 \u82cd\u7a79", filters)
+            require(r.url.query == null) { "query=${r.url.query}" }
+            require(r.url.encodedPath.endsWith("/d.html"))
+            require(
+                r.url.encodedFragment ==
+                    "q=" + java.net.URLEncoder.encode("\u6597\u7834 \u82cd\u7a79", "UTF-8"),
+            )
+            val rankRequest = h.requestWithMode(1, 0, rank = 2)
+            require(rankRequest.url.query == null && rankRequest.url.fragment == "rank=2")
+        }
+        check("no-match pagination advances from first letter") {
+            val h = Harness()
+            val r1 = h.request(1, "\u65e0\u6b64\u6807\u9898", filters)
+            require(r1.url.encodedPath.endsWith("/w.html"))
+            val p1 = h.parse(response(r1, z))
+            require(p1.hasNextPage)
+            val r2 = h.request(2, "\u65e0\u6b64\u6807\u9898", filters)
+            require(r1.url != r2.url) { "both=${r1.url}" }
+            require(r2.url.encodedPath.endsWith("/x.html"))
+        }
+        check("last letter terminates search") {
+            val h = Harness()
+            val r1 = h.request(1, "zzz", filters)
+            val p1 = h.parse(response(r1, z))
+            require(!p1.hasNextPage)
+            val r2 = h.request(2, "zzz", filters)
+            require(r2.url.fragment == "search-exhausted")
+        }
+        check("primary hit stops pagination") {
+            val h = Harness()
+            val r = h.request(1, "\u6597\u7834\u82cd\u7a79", filters)
+            val p = h.parse(response(r, dLetter))
+            require(p.mangas.any { it.title == "\u6597\u7834\u82cd\u7a79" })
+            require(!p.hasNextPage)
+        }
+        check("category current page resets rank") {
+            val h = Harness()
+            h.request(1, "\u6597", filters)
+            val r = h.requestWithMode(1, 1)
+            val p = h.parse(response(r, category))
+            require(p.mangas.size == 30) { "size=${p.mangas.size}" }
+            require(p.hasNextPage)
+        }
+        check("rank uses selected block") {
+            val h = Harness()
+            val r = h.requestWithMode(1, 0, rank = 1)
+            val p = h.parse(response(r, rank))
+            require(p.mangas.size == 15)
+        }
+        check("two out-of-order searches keep own query") {
+            val h = Harness()
+            val zr = h.request(1, "\u732a", filters)
+            val dr = h.request(1, "\u6597\u7834\u82cd\u7a79", filters)
+            val dp = h.parse(response(dr, dLetter))
+            val zp = h.parse(response(zr, z))
+            require(dp.mangas.all { it.title.contains("\u6597\u7834\u82cd\u7a79") }) {
+                "dp=${dp.mangas.map { it.title }.take(4)} dr=$dr"
+            }
+            require(zp.mangas.isNotEmpty() && zp.mangas.all { it.title.contains("\u732a") }) {
+                "zp=" + zp.mangas.take(4).map { it.title.map { c -> c.code } }
+            }
+        }
+        check("two out-of-order ranks keep own selection") {
+            val h = Harness()
+            val r1 = h.requestWithMode(1, 0, rank = 0)
+            val r2 = h.requestWithMode(1, 0, rank = 1)
+            val p2 = h.parse(response(r2, rank))
+            val p1 = h.parse(response(r1, rank))
+            val rankDoc = org.jsoup.Jsoup.parse(rank)
+            val t1 = rankDoc.select("div.allTop")[0].select("li a.vtip").first()!!.attr("title")
+            val t2 = rankDoc.select("div.allTop")[1].select("li a.vtip").first()!!.attr("title")
+            require(t1 != t2 && p1.mangas.first().title == t1 && p2.mangas.first().title == t2)
+        }
+        check("exhausted search is not rank page") {
+            val h = Harness()
+            val r = h.request(2, "zzz", filters)
+            require(r.url.fragment == "search-exhausted")
+            val p = h.parse(response(r, recent))
+            require(p.mangas.isEmpty() && !p.hasNextPage)
+        }
+        check("repeated search page is idempotent") {
+            val h = Harness()
+            val r1 = h.request(1, "\u732a", filters)
+            val r2 = h.request(1, "\u732a", filters)
+            require(r1.url == r2.url)
+            val a = h.parse(response(r1, z))
+            val b = h.parse(response(r2, z))
+            require(a.mangas.map { it.url } == b.mangas.map { it.url })
+        }
+        check("new search cannot invalidate previous response") {
+            val h = Harness()
+            val old = h.request(1, "\u732a", filters)
+            val new = h.request(1, "\u6597\u7834\u82cd\u7a79", filters)
+            val p = h.parse(response(old, z))
+            require(p.mangas.any { it.title == "\u732a\u7684\u590d\u4ec7" })
+            require(h.parse(response(new, dLetter)).mangas.any { it.title == "\u6597\u7834\u82cd\u7a79" })
+        }
+        check("URL normalization and host boundary") {
+            val h = Harness()
+            require(h.strip("https://laimanhua88.com/kanmanhua/11105/?x=1") == "/kanmanhua/11105/?x=1")
+            require(h.strip("https://[bad/") == "")
+            require(h.strip("https://laimanhua88.com") == "")
+            val companion = LaiManHua.Companion
+            val ref = companion.javaClass
+                .getDeclaredMethod("isSiteHost", String::class.java, String::class.java)
+                .apply { isAccessible = true }
+            val host = "www.laimanhua88.com"
+            val actual = listOf(host, "m.laimanhua88.com", "evilwww.laimanhua88.com")
+                .map { ref.invoke(companion, it, host) as Boolean }
+            require(actual == listOf(true, false, false)) { "hostResults=$actual" }
+        }
+        check("search real z index") {
+            val h = Harness()
+            val r = h.request(1, "\u732a", filters)
+            val p = h.parse(response(r, z))
+            require(p.mangas.any { it.title == "\u732a\u7684\u590d\u4ec7" })
+        }
+        check("popular merges all rank blocks") {
+            val h = Harness()
+            val r = Request.Builder()
+                .url("https://www.laimanhua88.com/kanmanhua/zaixian_hit.html")
+                .build()
+            val p = h.popularParse(response(r, rank))
+            require(p.mangas.size == 208) { "size=${p.mangas.size}" }
+        }
+        check("detail and chapters") {
+            val h = Harness()
+            val r = Request.Builder()
+                .url("https://www.laimanhua88.com/kanmanhua/11105/")
+                .build()
+            val d = h.detailsParse(response(r, detail))
+            require(d.title == "\u6597\u7834\u82cd\u7a79")
+            val c = h.chaptersParse(response(r, detail))
+            require(c.size == 626) { "size=${c.size}" }
+        }
+        check("page list decodes current picTree") {
+            val h = Harness()
+            val r = Request.Builder()
+                .url("https://www.laimanhua88.com/kanmanhua/11105/1806104891.html")
+                .build()
+            val p = h.pagesParse(response(r, chapter))
+            require(p.size == 23) { "size=${p.size}" }
+            require(p.first().imageUrl!!.endsWith("/0001.jpg"))
+        }
+
+        // ---- error classification -------------------------------------------------
+
+        check("cloudflare 403 is classified") {
+            val h = Harness()
+            val req = Request.Builder().url("https://www.laimanhua88.com/kanmanhua/x/").build()
+            val e = thrown {
+                h.readHtml(response(req, "<html>Just a moment...</html>", code = 403))
+            }
+            require(e is CloudflareChallengeException) {
+                "e=${e.javaClass.name}: ${e.message}"
+            }
+        }
+        check("site 5xx is classified") {
+            val h = Harness()
+            val req = Request.Builder().url("https://www.laimanhua88.com/kanmanhua/x/").build()
+            val e = thrown { h.readHtml(response(req, "busy", code = 503)) }
+            require(e is SiteUnavailableException) { "e=${e.javaClass.name}: ${e.message}" }
+        }
+        check("200 challenge page is classified") {
+            val h = Harness()
+            val req = Request.Builder().url("https://www.laimanhua88.com/kanmanhua/x/").build()
+            val e = thrown {
+                h.readHtml(response(req, "<html><title>Just a moment...</title></html>"))
+            }
+            require(e is CloudflareChallengeException) { "e=${e.javaClass.name}: ${e.message}" }
+        }
+        check("empty category page is a structure error") {
+            val h = Harness()
+            val r = h.requestWithMode(1, 1)
+            val e = thrown { h.parse(response(r, "<html><body></body></html>")) }
+            require(e is SiteChangedException) { "e=${e.javaClass.name}: ${e.message}" }
+        }
+        check("empty latest page is a structure error") {
+            val h = Harness()
+            val r = h.latestRequest(1)
+            val e = thrown { h.latestParse(response(r, "<html><body></body></html>")) }
+            require(e is SiteChangedException) { "e=${e.javaClass.name}: ${e.message}" }
+        }
+        check("empty chapter list is a structure error") {
+            val h = Harness()
+            val r = Request.Builder().url("https://www.laimanhua88.com/kanmanhua/1/").build()
+            val e = thrown { h.chaptersParse(response(r, "<html><body></body></html>")) }
+            require(e is SiteChangedException) { "e=${e.javaClass.name}: ${e.message}" }
+        }
+
+        // ---- detail / chapter normalization ---------------------------------------
+
+        check("detail fields are normalized") {
+            val h = Harness()
+            val req = Request.Builder().url("https://www.laimanhua88.com/kanmanhua/1/").build()
+            val html = "<html><head>" +
+                "<meta property=\"og:title\" content=\"Test\">" +
+                "<meta property=\"og:novel:author\" content=\"A\u3001B/A\">" +
+                "<meta property=\"og:novel:category\" " +
+                "content=\"\u5c11\u5e74\u70ed\u8840/\u5192\u9669/\u5c11\u5e74\u70ed\u8840\">" +
+                "<meta property=\"og:novel:status\" content=\"\u5df2\u5b8c\u672c\">" +
+                "<meta property=\"og:novel:update_time\" content=\"2026-01-02   03:04\">" +
+                "<meta property=\"og:image\" content=\"http://p.miyeye.cn/x.jpg@!180x240\">" +
+                "<meta property=\"og:description\" content=\"Desc\">" +
+                "</head><body></body></html>"
+            val d = h.detailsParse(response(req, html))
+            require(d.author == "A, B") { "author=${d.author}" }
+            require(d.genre == "\u5c11\u5e74\u70ed\u8840, \u5192\u9669") { "genre=${d.genre}" }
+            require(d.status == SManga.COMPLETED) { "status=${d.status}" }
+            require(d.thumbnail_url!!.startsWith("https://")) { "thumb=${d.thumbnail_url}" }
+            require(d.description!!.contains("\u66f4\u65b0\u65f6\u95f4\uff1a2026-01-02 03:04")) {
+                "desc=${d.description}"
+            }
+        }
+        check("chapters dedupe and parse chapter number") {
+            val h = Harness()
+            val req = Request.Builder().url("https://www.laimanhua88.com/kanmanhua/1/").build()
+            val html = "<html><body><div class=\"plist\"><ul>" +
+                "<li><a href=\"/kanmanhua/1/1001.html\">\u7b2c1\u8bdd</a></li>" +
+                "<li><a href=\"/kanmanhua/1/1001.html\">\u7b2c1\u8bdd</a></li>" +
+                "<li><a href=\"/kanmanhua/1/1002.html\">\u7b2c2\u8bdd</a></li>" +
+                "<li><a href=\"/kanmanhua/1/1003.html\">\u7b2c1-3\u8bdd</a></li>" +
+                "</ul></div></body></html>"
+            val c = h.chaptersParse(response(req, html))
+            require(c.size == 3) { "size=${c.size}" }
+            require(c[0].chapter_number == 1f) { "n0=${c[0].chapter_number}" }
+            require(c[2].chapter_number == 1f) { "n2=${c[2].chapter_number}" }
+        }
+        check("duplicate chapter in real fixture is removed") {
+            val h = Harness()
+            val r = Request.Builder()
+                .url("https://www.laimanhua88.com/kanmanhua/11105/")
+                .build()
+            val c = h.chaptersParse(response(r, detail))
+            val dup = c.filter { it.name == "\u7b2c1145\u8bdd\u6597\u5e1d\u4e4b\u95e8" }
+            require(dup.size == 1) { "dup=${dup.size}" }
+            require(dup[0].chapter_number == 1145f) { "num=${dup[0].chapter_number}" }
+        }
+        check("single chapter list is kept") {
+            val h = Harness()
+            val r = Request.Builder().url("https://www.laimanhua88.com/kanmanhua/1/").build()
+            val html = "<html><body><div class=\"plist\"><ul>" +
+                "<li><a href=\"/kanmanhua/1/1001.html\">\u7b2c1\u8bdd</a></li>" +
+                "</ul></div></body></html>"
+            val c = h.chaptersParse(response(r, html))
+            require(c.size == 1) { "size=${c.size}" }
+        }
+        check("unnumbered same title keeps distinct chapters") {
+            val h = Harness()
+            val r = Request.Builder().url("https://www.laimanhua88.com/kanmanhua/1/").build()
+            val html = "<html><body><div class=\"plist\"><ul>" +
+                "<li><a href=\"/kanmanhua/1/1001.html\">\u756a\u5916</a></li>" +
+                "<li><a href=\"/kanmanhua/1/1002.html\">\u756a\u5916</a></li>" +
+                "</ul></div></body></html>"
+            val c = h.chaptersParse(response(r, html))
+            require(c.size == 2) { "size=${c.size}" }
+        }
+        check("numbered duplicate title is deduped") {
+            val h = Harness()
+            val r = Request.Builder().url("https://www.laimanhua88.com/kanmanhua/1/").build()
+            val html = "<html><body><div class=\"plist\"><ul>" +
+                "<li><a href=\"/kanmanhua/1/1001.html\">\u7b2c1\u8bdd</a></li>" +
+                "<li><a href=\"/kanmanhua/1/1002.html\">\u7b2c1\u8bdd</a></li>" +
+                "</ul></div></body></html>"
+            val c = h.chaptersParse(response(r, html))
+            require(c.size == 1) { "size=${c.size}" }
+        }
+        check("image host fallback switches on 404") {
+            val hosts = listOf("https://img-a.example", "https://img-b.example")
+            val cls = Class.forName(
+                "eu.kanade.tachiyomi.extension.zh.laimanhua.LaiManHua\$ImageHostFallbackInterceptor",
+            )
+            val ctor = cls.declaredConstructors.first { it.parameterCount == 3 }
+            ctor.isAccessible = true
+            val interceptor = ctor.newInstance(
+                hosts,
+                { null as String? },
+                { _: String -> },
+            ) as Interceptor
+            val req = Request.Builder().url("https://img-a.example/p/1.jpg").build()
+            val seen = mutableListOf<String>()
+            val resp = interceptor.intercept(
+                FakeChain(req) { r ->
+                    seen.add(r.url.host)
+                    if (r.url.host == "img-a.example") {
+                        response(r, "missing", 404)
+                    } else {
+                        response(r, "ok", 200)
+                    }
+                },
+            )
+            require(resp.isSuccessful) { "code=${resp.code}" }
+            require(seen == listOf("img-a.example", "img-b.example")) { "seen=$seen" }
+        }
+
+        println("RESULT passed=$passed failed=$failed total=30")
+        if (failed > 0) kotlin.system.exitProcess(1)
+    }
+}

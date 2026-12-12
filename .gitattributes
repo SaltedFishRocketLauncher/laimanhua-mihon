@@ -1,0 +1,2 @@
+# Saved GB18030 pages must keep their exact bytes; do not apply EOL conversion.
+tools/regression/fixtures/*.html -text

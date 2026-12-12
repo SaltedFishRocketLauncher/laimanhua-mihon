@@ -21,6 +21,7 @@ env:
 jobs:
   build:
     runs-on: ubuntu-latest
+    timeout-minutes: 45
 
     steps:
       - name: Checkout
@@ -37,23 +38,35 @@ jobs:
         run: |
           set -e
           echo "---- 探测源站结构（提前发现改版）----"
-          URL="${BASE_URL}/kanmanhua/dafengdagengren/"
-          HTTP_CODE=$(curl -sSL --max-time 30 -A "Mozilla/5.0" -o /tmp/site.html -w "%{http_code}" "$URL" || echo "000")
-          echo "HTTP: ${HTTP_CODE}  bytes: $(wc -c < /tmp/site.html)"
-          # 网络/站点整体不可达：视为环境抖动，不阻断构建（避免假阳性）
-          if [ "$HTTP_CODE" != "200" ]; then
-            echo "::warning::源站返回 ${HTTP_CODE}，跳过结构校验（可能为网络抖动或临时不可用）"
-            exit 0
-          fi
           FAIL=0
-          grep -q 'og:title' /tmp/site.html && echo "OK: og:title 存在" || { echo "FAIL: og:title 缺失"; FAIL=1; }
-          grep -q 'og:novel:category' /tmp/site.html && echo "OK: og:novel:category 存在" || { echo "FAIL: og:novel:category 缺失"; FAIL=1; }
-          # 章节链接：详情页应存在 /kanmanhua/{slug}/{数字}.html
-          if grep -oE '/kanmanhua/[^"/]+/[0-9]+\.html' /tmp/site.html | grep -vE '/(zaixian_[a-z]+|[a-z]+)/[0-9]+\.html$' | grep -q .; then
-            echo "OK: 章节链接存在"
-          else
-            echo "FAIL: 未找到章节链接，站点模板可能已改版"; FAIL=1
-          fi
+          check_page() {
+            local NAME="$1" URL="$2" CODE BYTES MARK
+            shift 2
+            CODE=$(curl -sSL --max-time 30 -A "Mozilla/5.0" -o /tmp/site.html -w "%{http_code}" "$URL" || echo "000")
+            BYTES=$(wc -c < /tmp/site.html)
+            echo "[$NAME] HTTP: $CODE bytes: $BYTES"
+            # 网络/站点整体不可达：视为环境抖动，不阻断构建（避免假阳性）
+            if [ "$CODE" != "200" ]; then
+              echo "::warning::[$NAME] 返回 $CODE，跳过结构校验（可能为网络抖动或临时不可用）"
+              return 0
+            fi
+            for MARK in "$@"; do
+              if grep -qE "$MARK" /tmp/site.html; then
+                echo "OK: [$NAME] $MARK"
+              else
+                echo "FAIL: [$NAME] 缺少 $MARK"
+                FAIL=1
+              fi
+            done
+          }
+          check_page "详情页" "${BASE_URL}/kanmanhua/dafengdagengren/" \
+            'og:title' 'og:novel:category' '/kanmanhua/[^"/]+/[0-9]{4,}\.html'
+          check_page "最新更新" "${BASE_URL}/kanmanhua/zaixian_recent.html" \
+            'updateList' 'class="[^"]*video'
+          check_page "字母索引" "${BASE_URL}/kanmanhua/d.html" \
+            'dmList' '<dl'
+          check_page "榜单" "${BASE_URL}/kanmanhua/zaixian_hit.html" \
+            'allTop' 'vtip'
           if [ "$FAIL" -ne 0 ]; then
             echo "::error::源站结构校验失败，请人工确认 laimanhua88.com 是否改版"
             exit 1
@@ -73,6 +86,18 @@ jobs:
 
       - name: Install Pillow for icon resizing
         run: pip install --quiet Pillow
+
+      - name: Cache JVM regression toolchain
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cache/kotlinc
+            ~/.cache/regression-libs
+          key: regression-${{ runner.os }}-kotlin-1.9.22-v1
+
+      # 用保存的 GB18030 页面跑真实解析代码；不依赖网络与 Android 模拟器。
+      - name: Run JVM regression
+        run: bash tools/regression/run.sh
 
       - name: Setup Gradle 8.2
         uses: gradle/actions/setup-gradle@v3
@@ -206,3 +231,11 @@ jobs:
           name: laimanhua-apk
           path: build/outputs/apk/release/*.apk
           if-no-files-found: warn
+
+      - name: Upload build log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-log
+          path: build.log
+          if-no-files-found: ignore

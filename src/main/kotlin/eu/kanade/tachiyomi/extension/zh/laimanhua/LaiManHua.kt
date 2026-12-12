@@ -31,9 +31,17 @@ class LaiManHuaFactory : SourceFactory {
     override fun createSources() = listOf(LaiManHua())
 }
 
-/** [风险2] 供上层识别 CF 挑战。本类不实现 WebView。 */
+/** Cloudflare 挑战：与网络错误、站点改版分开，便于用户判断该换网络还是等修复。 */
 class CloudflareChallengeException(url: String) :
-    Exception("Cloudflare JS challenge @ $url")
+    Exception("Cloudflare 拦截：请切换网络或稍后重试（$url）")
+
+/** 站点 5xx：通常可稍后重试，不必改代码。 */
+class SiteUnavailableException(code: Int, url: String) :
+    Exception("站点暂时不可用（HTTP $code），请稍后重试（$url）")
+
+/** 页面结构变化：选择器或字段缺失，需要适配。 */
+class SiteChangedException(detail: String, url: String) :
+    Exception("站点结构可能已改版：$detail（$url）")
 
 /**
  * 基于 HttpSource：站点响应头无 charset（实际 GB18030），
@@ -55,6 +63,16 @@ class LaiManHua : HttpSource() {
     override val client = super.client.newBuilder()
         .addInterceptor(RefererInterceptor(siteHost, siteReferer))
         .addInterceptor(RetryInterceptor(siteHost))
+        // 图片主机失败切换：某台 CDN 缺图/限流时自动换下一台，成功后记住可用主机。
+        .addInterceptor(
+            ImageHostFallbackInterceptor(
+                IMAGE_HOSTS,
+                { cachedImageHost },
+            ) { host ->
+                cachedImageHost = host
+                cachedImageHostAt = System.currentTimeMillis()
+            },
+        )
         // 显式超时：源站 TTFB 实测可达 10s，默认 readTimeout 10s 会擦边失败；
         // 代理环境下握手更慢，留出余量但不要无限等待。
         .connectTimeout(10, TimeUnit.SECONDS)
@@ -99,20 +117,39 @@ class LaiManHua : HttpSource() {
 
     private fun readHtml(response: Response): String {
         val url = response.request.url.toString()
+        val body = response.body?.bytes()?.toString(gb18030).orEmpty()
         if (!response.isSuccessful) {
-            if (response.code == 403) {
-                val body = response.body?.bytes()?.toString(gb18030).orEmpty()
-                val isCf = body.contains("Just a moment") ||
-                    body.contains("cf-challenge") ||
-                    body.contains("challenge-platform") ||
-                    response.header("cf-mitigated")?.equals("challenge", true) == true
-                if (isCf) throw CloudflareChallengeException(url)
-                throw Exception("站点拒绝访问(非CF挑战) HTTP 403 @ $url")
+            when {
+                response.code == 403 && isCloudflareChallenge(body, response) ->
+                    throw CloudflareChallengeException(url)
+                response.code == 403 ->
+                    throw Exception("站点拒绝访问（HTTP 403，非 Cloudflare 挑战）：$url")
+                response.code == 404 ->
+                    throw Exception("页面不存在（HTTP 404）：$url")
+                response.code == 429 ->
+                    throw Exception("请求过于频繁（HTTP 429），请稍后重试：$url")
+                response.code >= 500 ->
+                    throw SiteUnavailableException(response.code, url)
+                else ->
+                    throw Exception("HTTP ${response.code}：$url")
             }
-            throw Exception("HTTP ${response.code} @ $url")
         }
-        return response.body!!.bytes().toString(gb18030)
+        if (body.isBlank()) throw SiteChangedException("响应为空", url)
+        // 200 也可能是 CF 挑战页。只认最明确的标记，避免把正常页里的
+        // challenge-platform 脚本（Cloudflare Bot Management 会注入）误判。
+        if (body.contains("<title>Just a moment") ||
+            response.header("cf-mitigated")?.equals("challenge", true) == true
+        ) {
+            throw CloudflareChallengeException(url)
+        }
+        return body
     }
+
+    private fun isCloudflareChallenge(body: String, response: Response): Boolean =
+        body.contains("Just a moment") ||
+            body.contains("cf-challenge") ||
+            body.contains("challenge-platform") ||
+            response.header("cf-mitigated")?.equals("challenge", true) == true
 
     // ------------------------------------------------------- 详情
 
@@ -121,31 +158,37 @@ class LaiManHua : HttpSource() {
 
     override fun fetchMangaDetails(manga: SManga): Observable<SManga> = Observable.fromCallable {
         val url = baseUrl + manga.url
-        parseDetails(Jsoup.parse(fetchHtml(url), url)).apply { initialized = true }
+        parseDetails(Jsoup.parse(fetchHtml(url), url), url).apply { initialized = true }
     }
 
-    override fun mangaDetailsParse(response: Response): SManga = parseDetails(parseBody(response))
+    override fun mangaDetailsParse(response: Response): SManga =
+        parseDetails(parseBody(response), response.request.url.toString())
 
-    private fun parseDetails(document: Document): SManga {
+    private fun parseDetails(document: Document, url: String): SManga {
         fun meta(p: String): String =
             document.selectFirst("meta[property=\"$p\"]")?.attr("content")?.trim().orEmpty()
 
+        val parsedTitle = meta("og:title")
+        if (parsedTitle.isBlank()) {
+            throw SiteChangedException("详情页缺少 og:title", url)
+        }
+        val rawStatus = meta("og:novel:status")
         return SManga.create().apply {
-            title = meta("og:title")
-            author = meta("og:novel:author")
+            title = parsedTitle
+            author = normalizeList(meta("og:novel:author"))
             // 保留 @!180x240：与列表页封面 URL 完全一致，Coil 可直接命中磁盘缓存；
             // 去掉后缀会变成另一张原图 URL（约 90-150KB），等于重复下载。
             thumbnail_url = normalizeThumb(meta("og:image"))
-            genre = meta("og:novel:category")
+            genre = normalizeList(meta("og:novel:category"))
             status = when {
-                meta("og:novel:status").contains("完结") -> SManga.COMPLETED
-                meta("og:novel:status").contains("连载") -> SManga.ONGOING
+                rawStatus.contains("完结") || rawStatus.contains("完本") -> SManga.COMPLETED
+                rawStatus.contains("连载") || rawStatus.contains("未完") -> SManga.ONGOING
                 else -> SManga.UNKNOWN
             }
             description = buildString {
                 append(meta("og:description"))
-                val joinTime = extractInfoValue(document, "加入时间")
-                val updateTime = meta("og:novel:update_time")
+                val joinTime = normalizeTime(extractInfoValue(document, "加入时间"))
+                val updateTime = normalizeTime(meta("og:novel:update_time"))
                 if (joinTime.isNotEmpty() || updateTime.isNotEmpty()) {
                     append("\n")
                     if (updateTime.isNotEmpty()) append("\n更新时间：$updateTime")
@@ -194,13 +237,26 @@ class LaiManHua : HttpSource() {
         }
 
         if (anchors.isNotEmpty()) {
-            return anchors.map { a ->
+            val seenUrls = LinkedHashSet<String>()
+            val seenTitles = LinkedHashSet<String>()
+            val parsed = ArrayList<SChapter>(anchors.size)
+            for (a in anchors) {
                 val chapter = SChapter.create()
                 chapter.name = a.text().trim().ifEmpty { a.attr("title").trim() }
                 // 必须存相对路径：HttpSource.getChapterUrl() 会做 baseUrl + url
                 chapter.url = stripDomain(a.attr("href"))
-                chapter
+                if (chapter.url.isBlank()) continue
+                // 站点偶发重复上架同一章（实测同一标题+同一 URL 出现两次），只保留第一条。
+                if (!seenUrls.add(chapter.url)) continue
+                val number = parseChapterNumber(chapter.name)
+                // 只对能解析出章节号的同名条目去重；「番外」这类同名不同章要保留。
+                if (number >= 0 && chapter.name.isNotBlank() && !seenTitles.add(chapter.name)) {
+                    continue
+                }
+                chapter.chapter_number = number
+                parsed.add(chapter)
             }
+            if (parsed.isNotEmpty()) return parsed
         }
 
         // 选择器兜底：若站点改了模板外壳（列表容器类名/ID 变化），改用正则从 HTML 直接
@@ -226,7 +282,7 @@ class LaiManHua : HttpSource() {
         }
         if (chapters.isNotEmpty()) return chapters
 
-        throw Exception("章节列表为空 @ $url")
+        throw SiteChangedException("未找到章节列表", url)
     }
 
     // ------------------------------------------------------- 图片列表（bug 修复点）
@@ -255,7 +311,7 @@ class LaiManHua : HttpSource() {
         }
 
         val paths = raw.split("\$qingtiandy\$").filter { it.isNotBlank() }
-        if (paths.isEmpty()) throw Exception("picTree 切分后为空 @ $chapterUrl")
+        if (paths.isEmpty()) throw SiteChangedException("picTree 切分后为空", chapterUrl)
 
         val host = resolveImageHost(chapterUrl, paths.first())
 
@@ -297,7 +353,7 @@ class LaiManHua : HttpSource() {
 
     private fun extractPicTree(document: Document, chapterUrl: String): String {
         val block: String = document.select("script:containsData(picTree)").firstOrNull()?.data()
-            ?: throw Exception("未找到 picTree 脚本块 @ $chapterUrl")
+            ?: throw SiteChangedException("未找到 picTree 脚本块", chapterUrl)
 
         val marker = "picTree"
         var from = block.indexOf(marker)
@@ -308,7 +364,7 @@ class LaiManHua : HttpSource() {
             if (!v.isNullOrBlank() && v.length > 32) return v
             from = block.indexOf(marker, from + marker.length)
         }
-        throw Exception("picTree 赋值解析失败 @ $chapterUrl")
+        throw SiteChangedException("picTree 赋值解析失败", chapterUrl)
     }
 
     // ------------------------------------------------------- 热门（全部榜单合并）
@@ -323,7 +379,7 @@ class LaiManHua : HttpSource() {
         val document = parseBody(response)
         val blocks = document.select("div.allTop")
         if (blocks.isEmpty()) {
-            throw Exception("未找到榜单容器 div.allTop @ ${response.request.url}")
+            throw SiteChangedException("未找到榜单容器 div.allTop", response.request.url.toString())
         }
 
         // 合并所有榜单并去重（同一作品会出现在多个分类榜中）
@@ -356,8 +412,11 @@ class LaiManHua : HttpSource() {
 
     override fun latestUpdatesParse(response: Response): MangasPage {
         val document = parseBody(response)
+        val pageUrl = response.request.url.toString()
+        val lis = document.select("div.updateList li")
+        if (lis.isEmpty()) throw SiteChangedException("未找到最新更新列表 div.updateList", pageUrl)
         val seen = LinkedHashSet<String>()
-        val mangas = document.select("div.updateList li").mapNotNull { li ->
+        val mangas = lis.mapNotNull { li ->
             // 只取作品链接；同 li 内的最新章节链接不能被当成作品。
             val a = li.selectFirst("a.video[href]") ?: return@mapNotNull null
             val path = stripDomain(a.attr("href"))
@@ -370,6 +429,7 @@ class LaiManHua : HttpSource() {
                 thumbnail_url = normalizeThumb(a.attr("i"))
             }
         }
+        if (mangas.isEmpty()) throw SiteChangedException("最新更新列表解析为空", pageUrl)
         return MangasPage(mangas, false)
     }
 
@@ -429,7 +489,10 @@ class LaiManHua : HttpSource() {
 
         if (requestUrl.encodedPath.endsWith("/kanmanhua/zaixian_hit.html")) {
             val idx = fragment.removePrefix("rank=").toIntOrNull() ?: 0
-            return MangasPage(parseRankBlock(parseBody(response), idx), false)
+            return MangasPage(
+                parseRankBlock(parseBody(response), idx, requestUrl.toString()),
+                false,
+            )
         }
 
         val document = parseBody(response)
@@ -455,13 +518,13 @@ class LaiManHua : HttpSource() {
             return MangasPage(primary.map { toSearchManga(it) }, hasNext)
         }
 
-        if (lis.isNotEmpty()) {
-            val mangas = parseMangaList(lis).map { toSearchManga(it) }
-            val currentPage = Regex("/(\\d+)\\.html$").find(requestUrl.encodedPath)
-                ?.groupValues?.get(1)?.toIntOrNull() ?: 1
-            return MangasPage(mangas, currentPage < parseTotalPages(document))
+        if (lis.isEmpty()) {
+            throw SiteChangedException("未找到分类列表 div.dmList", requestUrl.toString())
         }
-        return MangasPage(emptyList(), false)
+        val mangas = parseMangaList(lis).map { toSearchManga(it) }
+        val currentPage = Regex("/(\\d+)\\.html$").find(requestUrl.encodedPath)
+            ?.groupValues?.get(1)?.toIntOrNull() ?: 1
+        return MangasPage(mangas, currentPage < parseTotalPages(document))
     }
 
     /** 分类/字母索引条目的统一解析：标题、作品路径和封面必须来自同一个 li。 */
@@ -502,10 +565,10 @@ class LaiManHua : HttpSource() {
     }
 
     /** 解析指定序号的风云榜容器（div.allTop，实测 15 个） */
-    private fun parseRankBlock(document: Document, index: Int): List<SManga> {
+    private fun parseRankBlock(document: Document, index: Int, url: String): List<SManga> {
         val blocks = document.select("div.allTop")
         if (blocks.isEmpty()) {
-            throw Exception("未找到榜单容器 div.allTop")
+            throw SiteChangedException("未找到榜单容器 div.allTop", url)
         }
         val block = blocks[index.coerceIn(0, blocks.size - 1)]
         return block.select("li a.vtip").map { a ->
@@ -581,6 +644,32 @@ class LaiManHua : HttpSource() {
     }
 
     /**
+     * 站点作者/分类可能用「、，/|」等分隔多个值，统一成 Mihon 习惯的 ", "，
+     * 并去掉重复项，避免详情页显示「少年热血/冒险/少年热血」。
+     */
+    private fun normalizeList(raw: String): String =
+        raw.split(Regex("[,，、/|;；&]"))
+            .map { it.trim() }
+            .filter { it.isNotEmpty() }
+            .distinct()
+            .joinToString(", ")
+
+    /** 更新时间只做空白归一，保留站点原始日期格式，避免猜错格式反而丢信息。 */
+    private fun normalizeTime(raw: String): String =
+        raw.trim().replace(Regex("\\s+"), " ")
+
+    /**
+     * 从标题解析章节号，供 Mihon 排序/进度使用。
+     * 支持「第12话」「第12.5话」「第1-3话」「12话」；解析不出返回 -1。
+     */
+    private fun parseChapterNumber(name: String): Float {
+        CHAPTER_RANGE_RE.find(name)?.let { return it.groupValues[1].toFloatOrNull() ?: -1f }
+        CHAPTER_NUMBER_RE.find(name)?.let { return it.groupValues[1].toFloatOrNull() ?: -1f }
+        CHAPTER_NUMBER_BARE_RE.find(name)?.let { return it.groupValues[1].toFloatOrNull() ?: -1f }
+        return -1f
+    }
+
+    /**
      * 取汉字/字母的拼音首字母，用于定位字母索引页。
      *
      * GB2312 一级汉字区（0xB0A1-0xD7F9）按拼音排序，故可用一张分段边界表
@@ -617,6 +706,11 @@ class LaiManHua : HttpSource() {
         private const val MODE_RANK = 0
         private const val MODE_CATEGORY = 1
         private const val SEARCH_LETTERS = "abcdefghijklmnopqrstuvwxyz"
+
+        // 章节号解析：预编译，避免 600+ 章每章重复编译三个正则。
+        private val CHAPTER_RANGE_RE = Regex("第\\s*(\\d+)\\s*[-~至]\\s*\\d+\\s*[话話集卷回]")
+        private val CHAPTER_NUMBER_RE = Regex("第\\s*(\\d+(?:\\.\\d+)?)\\s*[话話集卷回]")
+        private val CHAPTER_NUMBER_BARE_RE = Regex("(\\d+(?:\\.\\d+)?)\\s*[话話集卷回]")
 
         /** 精确主机或其下级子域；evilwww.laimanhua88.com 不能借后缀冒充本站。 */
         private fun isSiteHost(host: String, siteHost: String): Boolean =
@@ -739,6 +833,78 @@ class LaiManHua : HttpSource() {
                         .build(),
                 )
             }
+        }
+    }
+
+    /**
+     * 图片主机失败切换：某台 CDN 缺图、限流或短暂 5xx 时，按 [hosts] 顺序换下一台，
+     * 成功后通过 [onSuccess] 记住可用主机，后续章节优先用它。
+     *
+     * 只处理 GET 且只对三个图片主机生效；封面域名、页面请求不受影响。
+     * 403/404 也切换：图片在 A 主机缺失但在 B 主机存在是站点常见情况。
+     */
+    private class ImageHostFallbackInterceptor(
+        hosts: List<String>,
+        private val preferredHost: () -> String?,
+        private val onSuccess: (String) -> Unit,
+    ) : Interceptor {
+        private val bases = hosts.map { it to it.toHttpUrl() }
+        private val hostSet = bases.map { it.second.host }.toSet()
+
+        override fun intercept(chain: Interceptor.Chain): Response {
+            val req = chain.request()
+            if (req.method != "GET" || req.url.host !in hostSet) {
+                return chain.proceed(req)
+            }
+
+            // 上次成功的主机最优先；其次是本次 URL 的主机；最后才是其余主机。
+            // 这样某台 CDN 失效后，后续图片不会每张都先撞一次 404。
+            val preferred = preferredHost()
+            val ordered = bases.sortedWith(
+                compareBy(
+                    { if (it.first == preferred) 0 else 1 },
+                    { if (it.second.host == req.url.host) 0 else 1 },
+                ),
+            )
+            var lastResponse: Response? = null
+            var lastError: IOException? = null
+            for ((base, baseUrl) in ordered) {
+                val target = if (req.url.host == baseUrl.host && req.url.scheme == baseUrl.scheme) {
+                    req
+                } else {
+                    req.newBuilder()
+                        .url(
+                            req.url.newBuilder()
+                                .scheme(baseUrl.scheme)
+                                .host(baseUrl.host)
+                                .port(baseUrl.port)
+                                .build(),
+                        )
+                        .build()
+                }
+                try {
+                    val response = chain.proceed(target)
+                    if (response.isSuccessful) {
+                        lastResponse?.close()
+                        onSuccess(base)
+                        return response
+                    }
+                    if (response.code !in RETRY_CODES) {
+                        lastResponse?.close()
+                        return response
+                    }
+                    lastResponse?.close()
+                    lastResponse = response
+                } catch (e: IOException) {
+                    lastError = e
+                }
+            }
+            lastResponse?.let { return it }
+            throw lastError ?: IOException("图片主机均不可用：${req.url}")
+        }
+
+        companion object {
+            private val RETRY_CODES = setOf(403, 404, 408, 429, 500, 502, 503, 504)
         }
     }
 
