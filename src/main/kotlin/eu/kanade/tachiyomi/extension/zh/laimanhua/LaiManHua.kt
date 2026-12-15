@@ -420,19 +420,28 @@ class LaiManHua : HttpSource() {
     }
 
     private fun extractPicTree(document: Document, chapterUrl: String): String {
-        val block: String = document.select("script:containsData(picTree)").firstOrNull()?.data()
-            ?: throw SiteChangedException("未找到 picTree 脚本块", chapterUrl)
-
-        val marker = "picTree"
-        var from = block.indexOf(marker)
-        while (from >= 0) {
-            val v = Regex("picTree\\s*=\\s*'([^']*)'")
-                .find(block, from)?.groupValues?.get(1)
-                ?.replace(Regex("\\s"), "")
-            if (!v.isNullOrBlank() && v.length > 32) return v
-            from = block.indexOf(marker, from + marker.length)
+        val block = document.select("script:containsData(picTree)").firstOrNull()?.data()
+        if (block != null) {
+            val marker = "picTree"
+            var from = block.indexOf(marker)
+            while (from >= 0) {
+                val v = Regex("picTree\\s*=\\s*'([^']*)'")
+                    .find(block, from)?.groupValues?.get(1)
+                    ?.replace(Regex("\\s"), "")
+                if (!v.isNullOrBlank() && v.length > 32) return v
+                from = block.indexOf(marker, from + marker.length)
+            }
         }
-        throw SiteChangedException("picTree 赋值解析失败", chapterUrl)
+
+        // 新模板：图片列表是 Base64，放在 qTcms_S_m_murl_e（可能还有 e2/e3）。
+        // 返回值交给 pageListParse 统一 Base64 解码并按 $qingtiandy$ 切分。
+        val html = document.outerHtml()
+        for (name in listOf("qTcms_S_m_murl_e", "qTcms_S_m_murl_e2", "qTcms_S_m_murl_e3")) {
+            val v = Regex(Regex.escape(name) + "\\s*=\\s*[\"']([^\"']+)[\"']")
+                .find(html)?.groupValues?.get(1)
+            if (!v.isNullOrBlank() && v.length > 32) return v
+        }
+        throw SiteChangedException("未找到 picTree/qTcms 图片数据", chapterUrl)
     }
 
     // ------------------------------------------------------- 热门（全部榜单合并）

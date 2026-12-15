@@ -334,6 +334,19 @@ object Regression {
             require(p.size == 23) { "size=${p.size}" }
             require(p.first().imageUrl!!.endsWith("/0001.jpg"))
         }
+        check("new qTcms chapter images") {
+            val h = Harness()
+            val r = Request.Builder()
+                .url("https://www.laimanhua88.com/kanmanhua/11140/2014086.html")
+                .build()
+            val bytes = live.resolve("live-chapter-new.html").readBytes()
+            val headers = Headers.Builder()
+                .add("Content-Type", "text/html; charset=utf-8")
+                .build()
+            val p = h.pagesParse(responseRaw(r, bytes, headers = headers))
+            require(p.size == 17) { "size=${p.size}" }
+            require(p.first().imageUrl!!.endsWith("/0001.jpg")) { "first=${p.first().imageUrl}" }
+        }
 
         // ---- error classification -------------------------------------------------
 
@@ -504,7 +517,7 @@ object Regression {
             require(seen == listOf("img-a.example", "img-b.example")) { "seen=$seen" }
         }
 
-        println("RESULT passed=$passed failed=$failed total=31")
+        println("RESULT passed=$passed failed=$failed total=32")
         if (failed > 0) kotlin.system.exitProcess(1)
     }
 }
