@@ -12,6 +12,7 @@ import eu.kanade.tachiyomi.source.model.SManga
 import eu.kanade.tachiyomi.source.online.HttpSource
 import okhttp3.ConnectionPool
 import okhttp3.Dispatcher
+import okhttp3.Dns
 import okhttp3.Headers
 import okhttp3.Interceptor
 import okhttp3.Request
@@ -21,6 +22,9 @@ import org.jsoup.Jsoup
 import org.jsoup.nodes.Document
 import rx.Observable
 import java.io.IOException
+import java.net.Inet4Address
+import java.net.InetAddress
+import java.net.SocketTimeoutException
 import java.net.URLDecoder
 import java.net.URLEncoder
 import java.nio.charset.Charset
@@ -60,7 +64,18 @@ class LaiManHua : HttpSource() {
     /** 站点 Referer，由 [baseUrl] 派生，避免站点换域名后图片 CDN 全部 403。 */
     private val siteReferer: String = "$baseUrl/"
 
+    /**
+     * 国内部分移动网络到 Cloudflare 的 IPv6 路由不通。OkHttp 默认按 DNS 顺序尝试，
+     * 可能先逐个连 IPv6，等连接超时才回落 IPv4，表现为长时间转圈后 SocketTimeout。
+     * 把 IPv4 排到前面；若网络只有 IPv6，列表顺序不变，仍会尝试 IPv6。
+     */
+    private val ipv4FirstDns = object : Dns {
+        override fun lookup(hostname: String): List<InetAddress> =
+            Dns.SYSTEM.lookup(hostname).sortedBy { if (it is Inet4Address) 0 else 1 }
+    }
+
     override val client = super.client.newBuilder()
+        .dns(ipv4FirstDns)
         .addInterceptor(RefererInterceptor(siteHost, siteReferer))
         .addInterceptor(RetryInterceptor(siteHost))
         // 图片主机失败切换：某台 CDN 缺图/限流时自动换下一台，成功后记住可用主机。
@@ -117,7 +132,8 @@ class LaiManHua : HttpSource() {
 
     private fun readHtml(response: Response): String {
         val url = response.request.url.toString()
-        val body = response.body?.bytes()?.toString(gb18030).orEmpty()
+        val bytes = response.body?.bytes() ?: ByteArray(0)
+        val body = decodeBody(bytes, response)
         if (!response.isSuccessful) {
             when {
                 response.code == 403 && isCloudflareChallenge(body, response) ->
@@ -145,6 +161,36 @@ class LaiManHua : HttpSource() {
         return body
     }
 
+    /**
+     * 站点同时存在两套模板：旧页 GB18030 且无 charset 响应头，新页 UTF-8 且
+     * 响应头/meta 明确声明。按响应头 -> meta -> GB18030 的顺序识别；
+     * 若头声明 UTF-8 但正文是 GB18030（会出现替换符），回退 GB18030。
+     */
+    private fun decodeBody(bytes: ByteArray, response: Response): String {
+        val charset = detectCharset(bytes, response)
+        val text = bytes.toString(charset)
+        if (charset != gb18030 && text.indexOf('\uFFFD') >= 0) {
+            return bytes.toString(gb18030)
+        }
+        return text
+    }
+
+    private fun detectCharset(bytes: ByteArray, response: Response): Charset {
+        charsetFrom(response.header("Content-Type").orEmpty())?.let { return it }
+        val sniff = bytes.copyOfRange(0, minOf(bytes.size, 2048)).toString(Charsets.ISO_8859_1)
+        charsetFrom(sniff)?.let { return it }
+        return gb18030
+    }
+
+    private fun charsetFrom(text: String): Charset? {
+        val name = Regex("charset\\s*=\\s*[\"']?([A-Za-z0-9_\\-]+)", RegexOption.IGNORE_CASE)
+            .find(text)?.groupValues?.get(1) ?: return null
+        return runCatching { Charset.forName(name) }.getOrNull()?.let {
+            // GB2312/GBK 都是 GB18030 的子集；统一用超集解码。
+            if (it.name().startsWith("GB", ignoreCase = true)) gb18030 else it
+        }
+    }
+
     private fun isCloudflareChallenge(body: String, response: Response): Boolean =
         body.contains("Just a moment") ||
             body.contains("cf-challenge") ||
@@ -167,30 +213,52 @@ class LaiManHua : HttpSource() {
     private fun parseDetails(document: Document, url: String): SManga {
         fun meta(p: String): String =
             document.selectFirst("meta[property=\"$p\"]")?.attr("content")?.trim().orEmpty()
+        fun info(label: String): String = extractInfoValue(document, label)
 
-        val parsedTitle = meta("og:title")
+        // 旧模板有 og:title/og:novel:*；新模板只有 h1 + div.info，必须回退。
+        val domTitle = document.selectFirst("h1")?.text()?.trim()
+            ?: document.title().substringBefore("漫画,").trim()
+        val parsedTitle = meta("og:title").ifBlank { domTitle }
         if (parsedTitle.isBlank()) {
-            throw SiteChangedException("详情页缺少 og:title", url)
+            throw SiteChangedException("详情页缺少标题", url)
         }
-        val rawStatus = meta("og:novel:status")
+        val rawStatus = meta("og:novel:status").ifBlank { info("连载状态") }
+        val authorValue = meta("og:novel:author")
+            .ifBlank { info("原著作者") }
+            .ifBlank { info("作者") }
+        val genreValue = meta("og:novel:category")
+            .ifBlank { info("剧情类别") }
+            .ifBlank { info("类别") }
+        val updateTimeRaw = meta("og:novel:update_time").ifBlank { info("更新时间") }
+        // 保留 @!180x240：与列表页封面 URL 完全一致，Coil 可直接命中磁盘缓存；
+        // 去掉后缀会变成另一张原图 URL（约 90-150KB），等于重复下载。
+        val thumb = meta("og:image").ifBlank {
+            // 新模板封面在 div.info_cover > p.cover > img.pic，不在 div.info 内。
+            document.selectFirst("div.info_cover img.pic")?.attr("src")
+                ?: document.selectFirst("div.info_cover img")?.attr("src")
+                ?: document.selectFirst("p.cover img.pic")?.attr("src")
+                ?: ""
+        }
+        val desc = meta("og:description").ifBlank {
+            document.selectFirst("meta[name=description]")?.attr("content").orEmpty()
+        }.trim()
+
         return SManga.create().apply {
             title = parsedTitle
-            author = normalizeList(meta("og:novel:author"))
-            // 保留 @!180x240：与列表页封面 URL 完全一致，Coil 可直接命中磁盘缓存；
-            // 去掉后缀会变成另一张原图 URL（约 90-150KB），等于重复下载。
-            thumbnail_url = normalizeThumb(meta("og:image"))
-            genre = normalizeList(meta("og:novel:category"))
+            author = normalizeList(authorValue)
+            thumbnail_url = normalizeThumb(thumb)
+            genre = normalizeList(genreValue)
             status = when {
                 rawStatus.contains("完结") || rawStatus.contains("完本") -> SManga.COMPLETED
                 rawStatus.contains("连载") || rawStatus.contains("未完") -> SManga.ONGOING
                 else -> SManga.UNKNOWN
             }
             description = buildString {
-                append(meta("og:description"))
-                val joinTime = normalizeTime(extractInfoValue(document, "加入时间"))
-                val updateTime = normalizeTime(meta("og:novel:update_time"))
+                append(desc)
+                val joinTime = normalizeTime(info("加入时间"))
+                val updateTime = normalizeTime(updateTimeRaw)
                 if (joinTime.isNotEmpty() || updateTime.isNotEmpty()) {
-                    append("\n")
+                    if (desc.isNotEmpty()) append("\n")
                     if (updateTime.isNotEmpty()) append("\n更新时间：$updateTime")
                     if (joinTime.isNotEmpty()) append("\n加入时间：$joinTime")
                 }
@@ -803,7 +871,11 @@ class LaiManHua : HttpSource() {
             if (cached != null && System.currentTimeMillis() - cached.first < HTML_CACHE_TTL_MS) {
                 return cached.second
             }
-            val html = client.newCall(GET(url, headers)).execute().use { readHtml(it) }
+            val html = try {
+                client.newCall(GET(url, headers)).execute().use { readHtml(it) }
+            } catch (e: SocketTimeoutException) {
+                throw Exception("请求超时：请切换 Wi-Fi/移动数据后重试（$url）", e)
+            }
             htmlCache[key] = System.currentTimeMillis() to html
             if (htmlCache.size > HTML_CACHE_MAX) {
                 htmlCache.keys.firstOrNull { it != key }?.let { htmlCache.remove(it) }

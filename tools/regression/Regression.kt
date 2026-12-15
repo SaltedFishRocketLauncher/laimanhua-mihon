@@ -129,6 +129,20 @@ object Regression {
         .body(html.toByteArray(gb18030).toResponseBody(null))
         .build()
 
+    private fun responseRaw(
+        request: Request,
+        bytes: ByteArray,
+        code: Int = 200,
+        headers: Headers = Headers.Builder().build(),
+    ): Response = Response.Builder()
+        .request(request)
+        .protocol(Protocol.HTTP_1_1)
+        .code(code)
+        .message("TEST")
+        .headers(headers)
+        .body(bytes.toResponseBody(null))
+        .build()
+
     private fun check(name: String, block: () -> Unit) {
         try {
             block()
@@ -414,6 +428,25 @@ object Regression {
             require(dup.size == 1) { "dup=${dup.size}" }
             require(dup[0].chapter_number == 1145f) { "num=${dup[0].chapter_number}" }
         }
+        check("new UTF-8 template without og tags") {
+            val h = Harness()
+            val r = Request.Builder()
+                .url("https://www.laimanhua88.com/kanmanhua/11140/")
+                .build()
+            val bytes = live.resolve("live-detail-new.html").readBytes()
+            val headers = Headers.Builder()
+                .add("Content-Type", "text/html; charset=utf-8")
+                .build()
+            val d = h.detailsParse(responseRaw(r, bytes, headers = headers))
+            require(d.title == "\u6597\u7f57\u5927\u96462\u7edd\u4e16\u5510\u95e8") { "title=${d.title}" }
+            require(d.author == "\u5510\u5bb6\u4e09\u5c11") { "author=${d.author}" }
+            require(d.genre == "\u63a8\u7406") { "genre=${d.genre}" }
+            require(d.status == SManga.ONGOING) { "status=${d.status}" }
+            require(d.thumbnail_url!!.contains("p.miyeye.cn")) { "thumb=${d.thumbnail_url}" }
+            val c = h.chaptersParse(responseRaw(r, bytes, headers = headers))
+            require(c.size == 1028) { "size=${c.size}" }
+            require(c.first().name == "\u756a\u5916 \u5c0f\u96c5\u7684\u751f\u65e5") { "first=${c.first().name}" }
+        }
         check("single chapter list is kept") {
             val h = Harness()
             val r = Request.Builder().url("https://www.laimanhua88.com/kanmanhua/1/").build()
@@ -471,7 +504,7 @@ object Regression {
             require(seen == listOf("img-a.example", "img-b.example")) { "seen=$seen" }
         }
 
-        println("RESULT passed=$passed failed=$failed total=30")
+        println("RESULT passed=$passed failed=$failed total=31")
         if (failed > 0) kotlin.system.exitProcess(1)
     }
 }

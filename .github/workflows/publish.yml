@@ -60,7 +60,7 @@ jobs:
             done
           }
           check_page "详情页" "${BASE_URL}/kanmanhua/dafengdagengren/" \
-            'og:title' 'og:novel:category' '/kanmanhua/[^"/]+/[0-9]{4,}\.html'
+            'og:title|class="title"' 'og:novel:category|剧情类别' '/kanmanhua/[^"/]+/[0-9]{4,}\.html'
           check_page "最新更新" "${BASE_URL}/kanmanhua/zaixian_recent.html" \
             'updateList' 'class="[^"]*video'
           check_page "字母索引" "${BASE_URL}/kanmanhua/d.html" \
