@@ -1,5 +1,12 @@
 # 变更记录
 
+## 1.4.69
+
+- 修复图片主机切换未关闭旧响应导致的 `IllegalStateException`。
+- 图片请求的 Referer 改为当前章节 URL，修复 7ffr/wwx 图床全站 HTTP 415。
+- 图片主机切换支持 HTTP 415；页面请求补 `Accept`。
+- 章节图片解析兼容 `qTcms_S_m_murl_e1`，并增加 `/mh160tuku/` 路径/Base64 兜底。
+
 ## 1.4.68
 
 - 兼容站点新阅读页：从 `qTcms_S_m_murl_e` 解码图片列表，旧 `picTree` 保留。

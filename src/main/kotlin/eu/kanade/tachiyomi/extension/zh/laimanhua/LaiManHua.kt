@@ -65,6 +65,13 @@ class LaiManHua : HttpSource() {
     private val siteReferer: String = "$baseUrl/"
 
     /**
+     * 新模板的部分图床（mhpic7ffr / mhpicwwx）只接受章节页 Referer；
+     * 用站点根 Referer 会返回 415。pageListParse 时更新为当前章节 URL。
+     */
+    @Volatile
+    private var chapterReferer: String = siteReferer
+
+    /**
      * 国内部分移动网络到 Cloudflare 的 IPv6 路由不通。OkHttp 默认按 DNS 顺序尝试，
      * 可能先逐个连 IPv6，等连接超时才回落 IPv4，表现为长时间转圈后 SocketTimeout。
      * 把 IPv4 排到前面；若网络只有 IPv6，列表顺序不变，仍会尝试 IPv6。
@@ -76,7 +83,13 @@ class LaiManHua : HttpSource() {
 
     override val client = super.client.newBuilder()
         .dns(ipv4FirstDns)
-        .addInterceptor(RefererInterceptor(siteHost, siteReferer))
+        .addInterceptor(
+            RefererInterceptor(
+                siteHost,
+                siteReferer,
+                IMAGE_HOSTS.map { it.toHttpUrl().host }.toSet(),
+            ) { chapterReferer },
+        )
         .addInterceptor(RetryInterceptor(siteHost))
         // 图片主机失败切换：某台 CDN 缺图/限流时自动换下一台，成功后记住可用主机。
         .addInterceptor(
@@ -124,6 +137,12 @@ class LaiManHua : HttpSource() {
     override fun headersBuilder(): Headers.Builder = super.headersBuilder()
         .set("Referer", siteReferer)
         .set("User-Agent", ua)
+        // 个别章节页/图片端点对缺失 Accept 返回 415；补一个浏览器常见值。
+        .set(
+            "Accept",
+            "text/html,application/xhtml+xml,application/xml;q=0.9," +
+                "image/avif,image/webp,*/*;q=0.8",
+        )
 
     // ------------------------------------------------------------ 解码
 
@@ -360,6 +379,8 @@ class LaiManHua : HttpSource() {
 
     override fun pageListParse(response: Response): List<Page> {
         val chapterUrl = response.request.url.toString()
+        // 图片加载由 Coil 另发请求；用当前章节 URL 作为图床 Referer。
+        chapterReferer = chapterUrl
         val document = parseBody(response)
         val payload = extractPicTree(document, chapterUrl)
 
@@ -425,7 +446,8 @@ class LaiManHua : HttpSource() {
             val marker = "picTree"
             var from = block.indexOf(marker)
             while (from >= 0) {
-                val v = Regex("picTree\\s*=\\s*'([^']*)'")
+                // 旧模板可能用单引号或双引号。
+                val v = Regex("picTree\\s*=\\s*['\"]([^'\"]*)['\"]")
                     .find(block, from)?.groupValues?.get(1)
                     ?.replace(Regex("\\s"), "")
                 if (!v.isNullOrBlank() && v.length > 32) return v
@@ -433,13 +455,29 @@ class LaiManHua : HttpSource() {
             }
         }
 
-        // 新模板：图片列表是 Base64，放在 qTcms_S_m_murl_e（可能还有 e2/e3）。
+        // 新模板：图片列表是 Base64，放在 qTcms_S_m_murl_e / e1 / e2 / e3。
         // 返回值交给 pageListParse 统一 Base64 解码并按 $qingtiandy$ 切分。
         val html = document.outerHtml()
-        for (name in listOf("qTcms_S_m_murl_e", "qTcms_S_m_murl_e2", "qTcms_S_m_murl_e3")) {
-            val v = Regex(Regex.escape(name) + "\\s*=\\s*[\"']([^\"']+)[\"']")
-                .find(html)?.groupValues?.get(1)
-            if (!v.isNullOrBlank() && v.length > 32) return v
+        val v = Regex("qTcms_S_m_murl_e[0-9]?\\s*=\\s*[\"']([^\"']+)[\"']")
+            .find(html)?.groupValues?.get(1)
+        if (!v.isNullOrBlank() && v.length > 32) return v
+
+        // 兜底：某些章节把路径放在别的变量里，直接抓章节图路径。
+        val direct = Regex("/mh160tuku/[^\"'\\s]+\\.(?:jpg|jpeg|png|webp)")
+            .findAll(html).map { it.value }.distinct().toList()
+        if (direct.isNotEmpty()) return direct.joinToString("\$qingtiandy\$")
+
+        // 再兜底：整段 Base64，解码后含 /mh160tuku/ 图片路径。
+        Regex("[A-Za-z0-9+/]{100,}={0,2}").findAll(html).forEach { m ->
+            val decoded = runCatching {
+                String(Base64.decode(m.value, Base64.DEFAULT), Charsets.UTF_8)
+            }.getOrNull()
+            if (decoded != null &&
+                decoded.contains("/mh160tuku/") &&
+                decoded.contains("\$qingtiandy\$")
+            ) {
+                return decoded
+            }
         }
         throw SiteChangedException("未找到 picTree/qTcms 图片数据", chapterUrl)
     }
@@ -902,18 +940,24 @@ class LaiManHua : HttpSource() {
     private class RefererInterceptor(
         private val siteHost: String,
         private val siteReferer: String,
+        private val imageHosts: Set<String>,
+        private val chapterReferer: () -> String,
     ) : Interceptor {
         override fun intercept(chain: Interceptor.Chain): Response {
             val req = chain.request()
-            return if (isSiteHost(req.url.host, siteHost)) {
-                chain.proceed(req)
-            } else {
-                chain.proceed(
-                    req.newBuilder()
-                        .header("Referer", siteReferer)
-                        .build(),
-                )
+            if (isSiteHost(req.url.host, siteHost)) {
+                return chain.proceed(req)
             }
+            val referer = if (req.url.host in imageHosts) {
+                chapterReferer().ifBlank { siteReferer }
+            } else {
+                siteReferer
+            }
+            return chain.proceed(
+                req.newBuilder()
+                    .header("Referer", referer)
+                    .build(),
+            )
         }
     }
 
@@ -950,6 +994,10 @@ class LaiManHua : HttpSource() {
             var lastResponse: Response? = null
             var lastError: IOException? = null
             for ((base, baseUrl) in ordered) {
+                // OkHttp 不允许上一个响应未关闭时再次 proceed。上一轮保留的
+                // retry 响应必须先关掉，否则会出现 "previous response is still open"。
+                lastResponse?.close()
+                lastResponse = null
                 val target = if (req.url.host == baseUrl.host && req.url.scheme == baseUrl.scheme) {
                     req
                 } else {
@@ -966,15 +1014,12 @@ class LaiManHua : HttpSource() {
                 try {
                     val response = chain.proceed(target)
                     if (response.isSuccessful) {
-                        lastResponse?.close()
                         onSuccess(base)
                         return response
                     }
                     if (response.code !in RETRY_CODES) {
-                        lastResponse?.close()
                         return response
                     }
-                    lastResponse?.close()
                     lastResponse = response
                 } catch (e: IOException) {
                     lastError = e
@@ -985,7 +1030,7 @@ class LaiManHua : HttpSource() {
         }
 
         companion object {
-            private val RETRY_CODES = setOf(403, 404, 408, 429, 500, 502, 503, 504)
+            private val RETRY_CODES = setOf(403, 404, 408, 415, 429, 500, 502, 503, 504)
         }
     }
 
