@@ -42,7 +42,10 @@ jobs:
           check_page() {
             local NAME="$1" URL="$2" CODE BYTES MARK
             shift 2
-            CODE=$(curl -sSL --max-time 30 -A "Mozilla/5.0" -o /tmp/site.html -w "%{http_code}" "$URL" || echo "000")
+            rm -f /tmp/site.html
+            # curl 超时/失败时不能停在 set -e，也不能假设 site.html 一定存在。
+            CODE=$(curl -sSL --max-time 30 -A "Mozilla/5.0" -o /tmp/site.html -w "%{http_code}" "$URL" 2>/dev/null) || CODE="000"
+            [ -f /tmp/site.html ] || : > /tmp/site.html
             BYTES=$(wc -c < /tmp/site.html)
             echo "[$NAME] HTTP: $CODE bytes: $BYTES"
             # 网络/站点整体不可达：视为环境抖动，不阻断构建（避免假阳性）
