@@ -28,27 +28,6 @@ object Regression {
 
         val client get() = source.client
 
-        /** 预置字母索引缓存：默认 26 个字母都为空，可再放入一个真实字母页 fixture。 */
-        fun seedSearchIndex(letter: String? = null, html: String? = null) {
-            val field = LaiManHua::class.java.getDeclaredField("searchIndexCache")
-            field.isAccessible = true
-            @Suppress("UNCHECKED_CAST")
-            val cache = field.get(source) as MutableMap<String, Any?>
-            val now = System.currentTimeMillis()
-            for (c in 'a'..'z') cache[c.toString()] = now to emptyList<Any>()
-            if (letter != null && html != null) {
-                val url = "https://www.laimanhua88.com/kanmanhua/$letter.html"
-                val doc = org.jsoup.Jsoup.parse(html, url)
-                val entries = invoke(
-                    "parseLetterEntries",
-                    arrayOf(org.jsoup.nodes.Document::class.java, String::class.java),
-                    doc,
-                    url,
-                )
-                cache[letter] = now to entries
-            }
-        }
-
         private fun invoke(name: String, types: Array<Class<*>>, vararg args: Any?): Any? =
             LaiManHua::class.java.getDeclaredMethod(name, *types).apply { isAccessible = true }
                 .invoke(source, *args)
@@ -224,20 +203,24 @@ object Regression {
             val rankRequest = h.requestWithMode(1, 0, rank = 2)
             require(rankRequest.url.query == null && rankRequest.url.fragment == "rank=2")
         }
-        check("search falls back across letters within first page") {
+        check("query yi ren maps to y index and matches title") {
             val h = Harness()
-            h.seedSearchIndex("d", dLetter)
-            val r = h.request(1, "\u7834\u82cd\u7a79", filters)
-            require(r.url.encodedPath.endsWith("/p.html")) { "url=${r.url}" }
-            val p = h.parse(response(r, z))
-            require(p.mangas.any { it.title == "\u6597\u7834\u82cd\u7a79" }) {
-                "matches=${p.mangas.map { it.title }.take(5)}"
+            val r = h.request(1, "\u4e00\u4eba", filters)
+            require(r.url.encodedPath.endsWith("/y.html")) { "url=${r.url}" }
+            val html = "<html><body><div class=\"dmList\"><ul><li>" +
+                "<p class=\"cover\"><img src=\"https://p.miyeye.cn/cover.jpg\"></p>" +
+                "<dl><dt><a href=\"/kanmanhua/yirenzhixia/\" title=\"\u4e00\u4eba\u4e4b\u4e0b\uff08\u5f02\u4eba\uff09\">\u4e00\u4eba\u4e4b\u4e0b\uff08\u5f02\u4eba\uff09</a></dt></dl>" +
+                "</li></ul></div></body></html>"
+            val p = h.parse(response(r, html))
+            require(p.mangas.size == 1) { "size=${p.mangas.size}" }
+            require(p.mangas[0].title == "\u4e00\u4eba\u4e4b\u4e0b\uff08\u5f02\u4eba\uff09") {
+                "title=${p.mangas[0].title}"
             }
+            require(p.mangas[0].url == "/kanmanhua/yirenzhixia/") { "url=${p.mangas[0].url}" }
             require(!p.hasNextPage)
         }
         check("search with no match returns empty first page") {
             val h = Harness()
-            h.seedSearchIndex()
             val r = h.request(1, "zzz", filters)
             val p = h.parse(response(r, z))
             require(p.mangas.isEmpty() && !p.hasNextPage) {
