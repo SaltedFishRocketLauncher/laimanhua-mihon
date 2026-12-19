@@ -10,6 +10,7 @@ import okhttp3.Protocol
 import okhttp3.Request
 import okhttp3.Response
 import okhttp3.ResponseBody.Companion.toResponseBody
+import java.net.Proxy
 import java.nio.charset.Charset
 import java.util.concurrent.TimeUnit
 
@@ -24,6 +25,29 @@ object Regression {
 
     private class Harness {
         private val source = LaiManHua()
+
+        val client get() = source.client
+
+        /** 预置字母索引缓存：默认 26 个字母都为空，可再放入一个真实字母页 fixture。 */
+        fun seedSearchIndex(letter: String? = null, html: String? = null) {
+            val field = LaiManHua::class.java.getDeclaredField("searchIndexCache")
+            field.isAccessible = true
+            @Suppress("UNCHECKED_CAST")
+            val cache = field.get(source) as MutableMap<String, Any?>
+            val now = System.currentTimeMillis()
+            for (c in 'a'..'z') cache[c.toString()] = now to emptyList<Any>()
+            if (letter != null && html != null) {
+                val url = "https://www.laimanhua88.com/kanmanhua/$letter.html"
+                val doc = org.jsoup.Jsoup.parse(html, url)
+                val entries = invoke(
+                    "parseLetterEntries",
+                    arrayOf(org.jsoup.nodes.Document::class.java, String::class.java),
+                    doc,
+                    url,
+                )
+                cache[letter] = now to entries
+            }
+        }
 
         private fun invoke(name: String, types: Array<Class<*>>, vararg args: Any?): Any? =
             LaiManHua::class.java.getDeclaredMethod(name, *types).apply { isAccessible = true }
@@ -200,23 +224,25 @@ object Regression {
             val rankRequest = h.requestWithMode(1, 0, rank = 2)
             require(rankRequest.url.query == null && rankRequest.url.fragment == "rank=2")
         }
-        check("no-match pagination advances from first letter") {
+        check("search falls back across letters within first page") {
             val h = Harness()
-            val r1 = h.request(1, "\u65e0\u6b64\u6807\u9898", filters)
-            require(r1.url.encodedPath.endsWith("/w.html"))
-            val p1 = h.parse(response(r1, z))
-            require(p1.hasNextPage)
-            val r2 = h.request(2, "\u65e0\u6b64\u6807\u9898", filters)
-            require(r1.url != r2.url) { "both=${r1.url}" }
-            require(r2.url.encodedPath.endsWith("/x.html"))
+            h.seedSearchIndex("d", dLetter)
+            val r = h.request(1, "\u7834\u82cd\u7a79", filters)
+            require(r.url.encodedPath.endsWith("/p.html")) { "url=${r.url}" }
+            val p = h.parse(response(r, z))
+            require(p.mangas.any { it.title == "\u6597\u7834\u82cd\u7a79" }) {
+                "matches=${p.mangas.map { it.title }.take(5)}"
+            }
+            require(!p.hasNextPage)
         }
-        check("last letter terminates search") {
+        check("search with no match returns empty first page") {
             val h = Harness()
-            val r1 = h.request(1, "zzz", filters)
-            val p1 = h.parse(response(r1, z))
-            require(!p1.hasNextPage)
-            val r2 = h.request(2, "zzz", filters)
-            require(r2.url.fragment == "search-exhausted")
+            h.seedSearchIndex()
+            val r = h.request(1, "zzz", filters)
+            val p = h.parse(response(r, z))
+            require(p.mangas.isEmpty() && !p.hasNextPage) {
+                "size=${p.mangas.size} next=${p.hasNextPage}"
+            }
         }
         check("primary hit stops pagination") {
             val h = Harness()
@@ -262,13 +288,6 @@ object Regression {
             val t1 = rankDoc.select("div.allTop")[0].select("li a.vtip").first()!!.attr("title")
             val t2 = rankDoc.select("div.allTop")[1].select("li a.vtip").first()!!.attr("title")
             require(t1 != t2 && p1.mangas.first().title == t1 && p2.mangas.first().title == t2)
-        }
-        check("exhausted search is not rank page") {
-            val h = Harness()
-            val r = h.request(2, "zzz", filters)
-            require(r.url.fragment == "search-exhausted")
-            val p = h.parse(response(r, recent))
-            require(p.mangas.isEmpty() && !p.hasNextPage)
         }
         check("repeated search page is idempotent") {
             val h = Harness()
@@ -489,6 +508,28 @@ object Regression {
             val c = h.chaptersParse(response(r, html))
             require(c.size == 1) { "size=${c.size}" }
         }
+        check("client bypasses http proxy by default") {
+            val h = Harness()
+            require(h.client.proxy === Proxy.NO_PROXY) { "proxy=${h.client.proxy}" }
+        }
+        check("direct route falls back when unavailable") {
+            val cls = Class.forName(
+                "eu.kanade.tachiyomi.extension.zh.laimanhua.LaiManHua\$DirectNetworkInterceptor",
+            )
+            val ctor = cls.declaredConstructors.first { it.parameterCount == 1 }
+            ctor.isAccessible = true
+            val interceptor = ctor.newInstance(Harness().client) as Interceptor
+            val req = Request.Builder().url("https://www.laimanhua88.com/kanmanhua/").build()
+            val seen = mutableListOf<String>()
+            val resp = interceptor.intercept(
+                FakeChain(req) { r ->
+                    seen.add(r.url.toString())
+                    response(r, "ok", 200)
+                },
+            )
+            require(resp.isSuccessful) { "code=${resp.code}" }
+            require(seen == listOf(req.url.toString())) { "seen=$seen" }
+        }
         check("image host fallback switches on 404") {
             val hosts = listOf("https://img-a.example", "https://img-b.example")
             val cls = Class.forName(
@@ -517,7 +558,7 @@ object Regression {
             require(seen == listOf("img-a.example", "img-b.example")) { "seen=$seen" }
         }
 
-        println("RESULT passed=$passed failed=$failed total=32")
+        println("RESULT passed=$passed failed=$failed total=33")
         if (failed > 0) kotlin.system.exitProcess(1)
     }
 }

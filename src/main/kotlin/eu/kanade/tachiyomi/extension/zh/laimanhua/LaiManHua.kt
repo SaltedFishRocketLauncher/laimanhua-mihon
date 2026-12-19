@@ -1,5 +1,10 @@
 package eu.kanade.tachiyomi.extension.zh.laimanhua
 
+import android.content.Context
+import android.net.ConnectivityManager
+import android.net.Network
+import android.net.NetworkCapabilities
+import android.os.Build
 import android.util.Base64
 import eu.kanade.tachiyomi.network.GET
 import eu.kanade.tachiyomi.source.SourceFactory
@@ -15,6 +20,7 @@ import okhttp3.Dispatcher
 import okhttp3.Dns
 import okhttp3.Headers
 import okhttp3.Interceptor
+import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.Response
 import okhttp3.HttpUrl.Companion.toHttpUrl
@@ -24,11 +30,14 @@ import rx.Observable
 import java.io.IOException
 import java.net.Inet4Address
 import java.net.InetAddress
+import java.net.Proxy
 import java.net.SocketTimeoutException
 import java.net.URLDecoder
 import java.net.URLEncoder
 import java.nio.charset.Charset
+import java.util.concurrent.Callable
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 
 class LaiManHuaFactory : SourceFactory {
@@ -81,8 +90,14 @@ class LaiManHua : HttpSource() {
             Dns.SYSTEM.lookup(hostname).sortedBy { if (it is Inet4Address) 0 else 1 }
     }
 
-    override val client = super.client.newBuilder()
+    /**
+     * 基础客户端：扩展的全部页面、章节和图片/下载请求都经由它发出。
+     * `.proxy(Proxy.NO_PROXY)` 让插件默认绕过系统/应用层 HTTP(S) 代理。
+     * VPN/TUN 代理不受 Proxy.NO_PROXY 影响，由 [DirectNetworkInterceptor] 尝试走底层直连网络。
+     */
+    private val baseClient: OkHttpClient = super.client.newBuilder()
         .dns(ipv4FirstDns)
+        .proxy(Proxy.NO_PROXY)
         .addInterceptor(
             RefererInterceptor(
                 siteHost,
@@ -117,6 +132,15 @@ class LaiManHua : HttpSource() {
         // 代理常静默掐断空闲连接，导致「以为在复用，其实要重连」。
         // 30s 心跳保持连接活性，避免为已死连接付二次握手代价。
         .pingInterval(30, TimeUnit.SECONDS)
+        .build()
+
+    /**
+     * 对外的图源客户端：在基础客户端最后加一层直连网络路由。
+     * 放在最后是因为它只负责传输层，Referer/重试/图片主机切换仍由外层拦截器处理；
+     * 不是 VPN 场景或无法绑定底层网络时，直接走原链路，不改变既有行为。
+     */
+    override val client: OkHttpClient = baseClient.newBuilder()
+        .addInterceptor(DirectNetworkInterceptor(baseClient))
         .build()
 
     private val gb18030: Charset = Charset.forName("GB18030")
@@ -556,8 +580,11 @@ class LaiManHua : HttpSource() {
      * 有搜索词时优先走搜索。
      *
      * 搜索上下文必须无共享状态：Mihon 会并发请求，响应也可能乱序或重试。
-     * 页码和首字母唯一确定字母页；关键词、榜单序号保存在 URL fragment 中随请求走，
-     * 不发送给服务器。解析只依赖自己的响应 URL，不读写另一请求的游标或缓存。
+     * 首字母、关键词保存在 URL fragment 中随请求走，不发送给服务器。
+     *
+     * 重要：Mihon 的 SourcePagingSource 在列表为空时会直接抛 NoResultsException，
+     * 不会因为 hasNextPage=true 自动请求下一页（全局搜索更是只取第 1 页）。
+     * 因此跨字母兜底必须在本插件内部、本次响应里完成，不能依赖空页翻页。
      */
     override fun searchMangaRequest(page: Int, query: String, filters: FilterList): Request {
         val mode = filters.filterIsInstance<BrowseModeFilter>().firstOrNull()?.state ?: MODE_RANK
@@ -574,24 +601,13 @@ class LaiManHua : HttpSource() {
             return GET("$baseUrl/kanmanhua/zaixian_hit.html#rank=$rank", headers)
         }
 
-        // 官方 /cse/search/ 已失效，改查 /kanmanhua/{a-z}.html 的全量标题索引。
-        // 首字母命中即停止；无命中时由 parse 报告 hasNextPage，Mihon 请求下一字母。
-        // 同一关键词的分页只在 26 个字母之间推进，不会反复请求同一页。
+        // 官方 /cse1/search/、/cse/search/ 不可用，改查 /kanmanhua/{a-z}.html 的
+        // 全量标题索引。总是从关键词首字母页开始；未命中时 parse 会在同一次响应内
+        // 继续查其余字母，返回合并结果且 hasNextPage=false。
         val keyword = query.trim()
         val firstLetter = pinyinInitial(keyword.firstOrNull()) ?: "a"
-        // 首字母由关键词决定，偏移量由 Mihon 页码决定；重复请求页 N 永远得到页 N。
-        // 正常流程到 z 后 hasNextPage=false，不会再请求下面的结束标记。
-        val letterIndex = SEARCH_LETTERS.indexOf(firstLetter) + safePage - 1
-        val letter = if (letterIndex in SEARCH_LETTERS.indices) {
-            SEARCH_LETTERS[letterIndex].toString()
-        } else {
-            null
-        }
-        if (letter == null) {
-            return GET("$baseUrl/kanmanhua/zaixian_recent.html#search-exhausted", headers)
-        }
         val encodedQuery = URLEncoder.encode(keyword, "UTF-8")
-        val url = ("$baseUrl/kanmanhua/$letter.html").toHttpUrl().newBuilder()
+        val url = ("$baseUrl/kanmanhua/$firstLetter.html").toHttpUrl().newBuilder()
             .encodedFragment("q=$encodedQuery")
             .build()
         return GET(url.toString(), headers)
@@ -600,7 +616,6 @@ class LaiManHua : HttpSource() {
     override fun searchMangaParse(response: Response): MangasPage {
         val requestUrl = response.request.url
         val fragment = requestUrl.fragment.orEmpty()
-        if (fragment == "search-exhausted") return MangasPage(emptyList(), false)
 
         if (requestUrl.encodedPath.endsWith("/kanmanhua/zaixian_hit.html")) {
             val idx = fragment.removePrefix("rank=").toIntOrNull() ?: 0
@@ -621,16 +636,19 @@ class LaiManHua : HttpSource() {
         // 关键词来自该响应自己的 URL，不能读取另一并发搜索留下的全局字段。
         val lis = document.select("div.dmList li")
         if (keyword != null) {
-            val currentLetter = requestUrl.encodedPath
-                .substringAfterLast('/').substringBeforeLast('.').lowercase()
-            val primary = parseMangaList(lis)
-                .filter { it.first.contains(keyword, ignoreCase = true) }
-
-            // 首字母页命中即结束；否则继续到下一字母，空结果页也必须保持 hasNextPage=true，
-            // 否则 Mihon 会在空白页停止。仅返回本页命中，绝不重复返回此前字母的缓存。
-            val hasNext = primary.isEmpty() &&
-                currentLetter.length == 1 && currentLetter[0] in 'a'..'y'
-            return MangasPage(primary.map { toSearchManga(it) }, hasNext)
+            val currentLetter = letterFromPath(requestUrl.encodedPath)
+            val entries = parseLetterEntries(document, requestUrl.toString())
+            if (currentLetter != null) {
+                cacheSearchIndex(currentLetter, entries)
+            }
+            val primary = entries.filter { it.title.contains(keyword, ignoreCase = true) }
+            val matches = if (primary.isNotEmpty()) {
+                primary
+            } else {
+                searchAcrossLetters(keyword, currentLetter)
+            }
+            // 所有命中都在本次响应返回，Mihon 不需要也不应该再翻页。
+            return MangasPage(matches.map { toSearchManga(it) }, false)
         }
 
         if (lis.isEmpty()) {
@@ -642,23 +660,117 @@ class LaiManHua : HttpSource() {
         return MangasPage(mangas, currentPage < parseTotalPages(document))
     }
 
+    private data class MangaListEntry(val title: String, val path: String, val thumbnail: String)
+
     /** 分类/字母索引条目的统一解析：标题、作品路径和封面必须来自同一个 li。 */
-    private fun parseMangaList(lis: org.jsoup.select.Elements): List<Triple<String, String, String>> =
+    private fun parseMangaList(lis: org.jsoup.select.Elements): List<MangaListEntry> =
         lis.mapNotNull { li ->
             val a = li.selectFirst("dl dt a[href]") ?: return@mapNotNull null
             val title = a.attr("title").trim().ifEmpty { a.text().trim() }
             val path = stripDomain(a.attr("href"))
             if (title.isBlank() || path.isBlank()) return@mapNotNull null
-            Triple(title, path, normalizeThumb(li.selectFirst("p.cover img")?.attr("src").orEmpty()))
+            MangaListEntry(
+                title,
+                path,
+                normalizeThumb(li.selectFirst("p.cover img")?.attr("src").orEmpty()),
+            )
         }
 
-    /** 把缓存的三元组转成 SManga */
-    private fun toSearchManga(item: Triple<String, String, String>): SManga {
+    /** 把缓存条目转成 SManga */
+    private fun toSearchManga(item: MangaListEntry): SManga {
         val manga = SManga.create()
-        manga.title = item.first
-        manga.url = item.second
-        manga.thumbnail_url = item.third
+        manga.title = item.title
+        manga.url = item.path
+        manga.thumbnail_url = item.thumbnail
         return manga
+    }
+
+    /** 解析字母索引页；保留“div.dmList 存在但为空”视为该字母暂无作品。 */
+    private fun parseLetterEntries(document: Document, url: String): List<MangaListEntry> {
+        val dmList = document.selectFirst("div.dmList")
+            ?: throw SiteChangedException("未找到字母索引列表 div.dmList", url)
+        return parseMangaList(dmList.select("li"))
+    }
+
+    private fun letterFromPath(encodedPath: String): String? {
+        val letter = encodedPath.substringAfterLast('/').substringBeforeLast('.').lowercase()
+        return letter.takeIf { it.length == 1 && it[0] in 'a'..'z' }
+    }
+
+    private fun cacheSearchIndex(letter: String, entries: List<MangaListEntry>) {
+        searchIndexCache[letter] = System.currentTimeMillis() to entries
+    }
+
+    /**
+     * 读取某个字母的完整索引（带 30 分钟内存缓存和按字母单飞）。
+     * 只有首字母页无命中时才会走到这里；第一次可能会补抓其余字母，后续搜索命中缓存。
+     */
+    private fun loadSearchLetter(letter: String): List<MangaListEntry> {
+        val cached = searchIndexCache[letter]
+        if (cached != null && System.currentTimeMillis() - cached.first < SEARCH_INDEX_TTL_MS) {
+            return cached.second
+        }
+        val existing = searchIndexLocks[letter]
+        val lock = existing ?: run {
+            val newLock = Any()
+            searchIndexLocks.putIfAbsent(letter, newLock) ?: newLock
+        }
+        synchronized(lock) {
+            val fresh = searchIndexCache[letter]
+            if (fresh != null && System.currentTimeMillis() - fresh.first < SEARCH_INDEX_TTL_MS) {
+                return fresh.second
+            }
+            val url = "$baseUrl/kanmanhua/$letter.html"
+            val html = try {
+                client.newCall(GET(url, headers)).execute().use { readHtml(it) }
+            } catch (e: SocketTimeoutException) {
+                throw Exception("搜索请求超时：请切换 Wi-Fi/移动数据后重试（$url）", e)
+            }
+            val entries = parseLetterEntries(Jsoup.parse(html, url), url)
+            searchIndexCache[letter] = System.currentTimeMillis() to entries
+            return entries
+        }
+    }
+
+    /** 首字母页没命中时，并行补查其余 25 个字母；结果按字母顺序去重返回。 */
+    private fun searchAcrossLetters(keyword: String, skipLetter: String?): List<MangaListEntry> {
+        val letters = SEARCH_LETTERS.map { it.toString() }.filter { it != skipLetter }
+        if (letters.isEmpty()) return emptyList()
+        val pages = arrayOfNulls<List<MangaListEntry>>(letters.size)
+        val errors = arrayOfNulls<Throwable>(letters.size)
+        val pool = Executors.newFixedThreadPool(minOf(SEARCH_INDEX_THREADS, letters.size))
+        try {
+            val futures = letters.mapIndexed { index, letter ->
+                pool.submit(Callable {
+                    try {
+                        pages[index] = loadSearchLetter(letter)
+                    } catch (e: Exception) {
+                        errors[index] = e
+                    }
+                })
+            }
+            futures.forEach { it.get() }
+        } finally {
+            pool.shutdownNow()
+        }
+
+        val seen = HashSet<String>()
+        val matches = ArrayList<MangaListEntry>()
+        var firstError: Throwable? = null
+        for (i in letters.indices) {
+            val page = pages[i]
+            if (page == null) {
+                if (errors[i] != null && firstError == null) firstError = errors[i]
+                continue
+            }
+            for (entry in page) {
+                if (entry.title.contains(keyword, ignoreCase = true) && seen.add(entry.path)) {
+                    matches.add(entry)
+                }
+            }
+        }
+        if (matches.isEmpty() && firstError != null) throw firstError
+        return matches
     }
 
     /**
@@ -839,6 +951,10 @@ class LaiManHua : HttpSource() {
         private const val HTML_CACHE_TTL_MS = 30_000L
         private const val HTML_CACHE_MAX = 4
 
+        // 搜索字母索引缓存：30 分钟内复用，避免一次跨字母检索后每次重抓。
+        private const val SEARCH_INDEX_TTL_MS = 30 * 60 * 1000L
+        private const val SEARCH_INDEX_THREADS = 6
+
         // 图片主机探测结果缓存：10 分钟内不重复 HEAD
         private const val IMAGE_HOST_TTL_MS = 10 * 60 * 1000L
 
@@ -906,6 +1022,11 @@ class LaiManHua : HttpSource() {
     private val htmlLocks = ConcurrentHashMap<String, Any>()
     private val htmlCache = ConcurrentHashMap<String, Pair<Long, String>>()
 
+    /** 字母索引页解析缓存：字母 -> (抓取时间, 条目)。仅内存，30 分钟过期。 */
+    private val searchIndexLocks = ConcurrentHashMap<String, Any>()
+    private val searchIndexCache =
+        ConcurrentHashMap<String, Pair<Long, List<MangaListEntry>>>()
+
     private fun fetchHtml(url: String): String {
         val key = url.trimEnd('/')
         val existing = htmlLocks[key]
@@ -929,6 +1050,186 @@ class LaiManHua : HttpSource() {
             }
             return html
         }
+    }
+
+    /**
+     * 插件侧“直连优先”的传输层兜底。
+     *
+     * - 普通 HTTP/SOCKS 代理：已由 [baseClient] 的 `Proxy.NO_PROXY` 绕过；
+     * - VPN/TUN：检测到当前网络是 VPN 时，尝试找出一个可用的非 VPN 底层网络，
+     *   用该网络的 SocketFactory + DNS 单独执行请求；
+     * - 底层网络不可用（VPN 未允许 bypass、系统限制、Android < 6.0）时，
+     *   自动回退到原链路，不改变原有可用性。
+     *
+     * 只有 VPN 应用调用过 `VpnService.Builder.allowBypass()`，系统才允许普通 App
+     * 绑定到其他网络；插件无法替 VPN 应用打开这个开关。
+     */
+    private class DirectNetworkInterceptor(
+        private val baseClient: OkHttpClient,
+    ) : Interceptor {
+        @Volatile
+        private var disabledUntil = 0L
+
+        override fun intercept(chain: Interceptor.Chain): Response {
+            val request = chain.request()
+            if (System.currentTimeMillis() < disabledUntil) {
+                return chain.proceed(request)
+            }
+            val direct = runCatching { DirectNetworkRouter.clientFor(baseClient) }
+                .getOrNull() ?: return chain.proceed(request)
+            return try {
+                direct.newCall(request).execute()
+            } catch (_: Exception) {
+                // 直连尝试失败（VPN 不允许 bypass、底层网络切换等）：短时间冷却后回退原链路。
+                disabledUntil = System.currentTimeMillis() + DIRECT_RETRY_COOLDOWN_MS
+                chain.proceed(request)
+            }
+        }
+
+        companion object {
+            private const val DIRECT_RETRY_COOLDOWN_MS = 30_000L
+        }
+    }
+
+    /**
+     * 寻找并缓存“非 VPN 底层网络”的直连 client。
+     * 不依赖 Mihon 私有 API：Context 优先从全局客户端的拦截器字段中取，
+     * 取不到时再尝试 Android 的 ActivityThread 入口，全部失败则返回 null。
+     */
+    private object DirectNetworkRouter {
+        private const val MAX_CLIENTS = 4
+
+        @Volatile
+        private var appContext: Context? = null
+
+        @Volatile
+        private var contextResolved = false
+
+        private val clients = ConcurrentHashMap<Network, OkHttpClient>()
+
+        @Suppress("DEPRECATION")
+        fun clientFor(baseClient: OkHttpClient): OkHttpClient? {
+            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M) return null
+            val context = resolveContext(baseClient) ?: return null
+            val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+                ?: return null
+            val active = cm.activeNetwork ?: return null
+            val activeCaps = cm.getNetworkCapabilities(active) ?: return null
+
+            // 只有当前流量确实被 VPN 接管时才尝试底层网络；否则默认链路本身就是直连。
+            val activeIsVpn = activeCaps.hasTransport(NetworkCapabilities.TRANSPORT_VPN) ||
+                !activeCaps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
+            if (!activeIsVpn) return null
+
+            val direct = runCatching {
+                cm.allNetworks
+                    .asSequence()
+                    .filter { it != active }
+                    .mapNotNull { network ->
+                        val caps = cm.getNetworkCapabilities(network) ?: return@mapNotNull null
+                        if (!caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)) {
+                            return@mapNotNull null
+                        }
+                        if (!caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)) {
+                            return@mapNotNull null
+                        }
+                        if (caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) {
+                            return@mapNotNull null
+                        }
+                        network to caps
+                    }
+                    .sortedWith(
+                        compareByDescending<Pair<Network, NetworkCapabilities>> {
+                            it.second.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
+                        }.thenBy { transportRank(it.second) },
+                    )
+                    .firstOrNull()
+                    ?.first
+            }.getOrNull() ?: return null
+
+            clients[direct]?.let { return it }
+            synchronized(this) {
+                clients[direct]?.let { return it }
+                val directClient = runCatching {
+                    val builder = baseClient.newBuilder()
+                    // 直连 client 只负责传输层；外层拦截器已经处理 Referer/重试/图片主机切换。
+                    builder.interceptors().clear()
+                    builder.socketFactory(direct.socketFactory)
+                        .dns(DirectNetworkDns(direct))
+                        .proxy(Proxy.NO_PROXY)
+                        .connectionPool(ConnectionPool(8, 5, TimeUnit.MINUTES))
+                        .build()
+                }.getOrNull() ?: return null
+
+                if (clients.size >= MAX_CLIENTS) {
+                    val oldest = clients.keys.firstOrNull { it != direct }
+                    if (oldest != null) {
+                        clients.remove(oldest)?.connectionPool?.evictAll()
+                    }
+                }
+                clients[direct] = directClient
+                return directClient
+            }
+        }
+
+        private fun transportRank(caps: NetworkCapabilities): Int = when {
+            caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) -> 0
+            caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) -> 1
+            caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) -> 2
+            else -> 3
+        }
+
+        private fun resolveContext(baseClient: OkHttpClient): Context? {
+            appContext?.let { return it }
+            if (contextResolved) return null
+            synchronized(this) {
+                appContext?.let { return it }
+                if (contextResolved) return null
+
+                for (interceptor in baseClient.interceptors) {
+                    val found = findContext(interceptor)
+                    if (found != null) {
+                        appContext = found.applicationContext ?: found
+                        break
+                    }
+                }
+                if (appContext == null) {
+                    appContext = runCatching {
+                        val app = Class.forName("android.app.ActivityThread")
+                            .getMethod("currentApplication")
+                            .invoke(null) as? Context
+                        app?.applicationContext ?: app
+                    }.getOrNull()
+                }
+                contextResolved = true
+            }
+            return appContext
+        }
+
+        private fun findContext(target: Any): Context? {
+            var cls: Class<*>? = target.javaClass
+            while (cls != null && cls != Any::class.java) {
+                for (field in cls.declaredFields) {
+                    if (!Context::class.java.isAssignableFrom(field.type)) continue
+                    try {
+                        field.isAccessible = true
+                        val value = field.get(target) as? Context
+                        if (value != null) return value
+                    } catch (_: Throwable) {
+                        // try next field / superclass
+                    }
+                }
+                cls = cls.superclass
+            }
+            return null
+        }
+    }
+
+    /** 使用指定底层网络自己的 DNS，避免 VPN 的 fake-IP / 劫持 DNS 干扰。 */
+    private class DirectNetworkDns(private val network: Network) : Dns {
+        override fun lookup(hostname: String): List<InetAddress> =
+            network.getAllByName(hostname).toList()
+                .sortedBy { if (it is Inet4Address) 0 else 1 }
     }
 
     /**
