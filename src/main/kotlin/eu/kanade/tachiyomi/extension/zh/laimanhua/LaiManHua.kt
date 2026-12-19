@@ -1111,8 +1111,7 @@ class LaiManHua : HttpSource() {
         fun clientFor(baseClient: OkHttpClient): OkHttpClient? {
             if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M) return null
             val context = resolveContext(baseClient) ?: return null
-            val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
-                ?: return null
+            val cm = connectivityManager(context) ?: return null
             val active = cm.activeNetwork ?: return null
             val activeCaps = cm.getNetworkCapabilities(active) ?: return null
 
@@ -1189,7 +1188,7 @@ class LaiManHua : HttpSource() {
                 for (interceptor in baseClient.interceptors) {
                     val found = findContext(interceptor)
                     if (found != null) {
-                        appContext = found.applicationContext ?: found
+                        appContext = applicationContext(found)
                         break
                     }
                 }
@@ -1198,13 +1197,31 @@ class LaiManHua : HttpSource() {
                         val app = Class.forName("android.app.ActivityThread")
                             .getMethod("currentApplication")
                             .invoke(null) as? Context
-                        app?.applicationContext ?: app
+                        app?.let { applicationContext(it) }
                     }.getOrNull()
                 }
                 contextResolved = true
             }
             return appContext
         }
+
+        /**
+         * extensions-lib 自带一个精简的 android.content.Context 占位类，Gradle 编译时
+         * 会遮住 Android SDK 里的真实 Context，因此不能用 kotlin 直接调用它的方法；
+         * 运行时对象是真实 Application/Context，用反射调用即可。
+         */
+        private fun connectivityManager(context: Context): ConnectivityManager? = runCatching {
+            val service = context.javaClass
+                .getMethod("getSystemService", String::class.java)
+                .invoke(context, "connectivity")
+            service as? ConnectivityManager
+        }.getOrNull()
+
+        private fun applicationContext(context: Context): Context = runCatching {
+            context.javaClass
+                .getMethod("getApplicationContext")
+                .invoke(context) as? Context
+        }.getOrNull() ?: context
 
         private fun findContext(target: Any): Context? {
             var cls: Class<*>? = target.javaClass
