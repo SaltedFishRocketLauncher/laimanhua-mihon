@@ -135,7 +135,7 @@ class LaiManHua : HttpSource() {
     /**
      * 对外的图源客户端：在基础客户端最后加一层直连网络路由。
      * 放在最后是因为它只负责传输层，Referer/重试/图片主机切换仍由外层拦截器处理；
-     * 不是 VPN 场景或无法绑定底层网络时，直接走原链路，不改变既有行为。
+     * 非 VPN 场景走原链路；VPN 下无法绑定底层网络则明确报错，不回退代理链路。
      */
     override val client: OkHttpClient = baseClient.newBuilder()
         .addInterceptor(DirectNetworkInterceptor(baseClient))
@@ -1262,33 +1262,43 @@ class LaiManHua : HttpSource() {
     }
 
     /**
-     * 指数退避重试：仅对 GET 在服务端错误时重试。
-     *
-     * 说明：OkHttp 默认的 retryOnConnectionFailure 只重试连接层失败，不重试 HTTP 5xx；
-     * 这里补上 5xx（如 CDN 瞬时 503）。退避 1s、2s，最多重试 2 次，避免反复打脆弱 CDN。
-     * 故意排除 HEAD：resolveImageHost 用 HEAD 探测主机可用性，应快速失败切下一个主机，
-     * 若对 HEAD 也重试会每次探测多等 3s。非幂等请求（POST 等）同样不重试。
+     * 页面 GET 的瞬时超时最多再试一次；既有 HTTP 5xx 重试逻辑不变。
+     * 图片交给图床切换处理，HEAD 探测与非幂等请求均不在这里重试。
      */
     private class RetryInterceptor(private val siteHost: String) : Interceptor {
         override fun intercept(chain: Interceptor.Chain): Response {
             val req = chain.request()
             if (req.method != "GET") return chain.proceed(req)
 
-            // 页面请求值得多等一会儿；图片请求要走就快走，别把 dispatcher 槽位睡死。
-            // 原来的 1s/2s 退避对所有 GET 生效，图片一多会把同主机并发全部占住。
             val isPage = isSiteHost(req.url.host, siteHost)
             val maxRetries = if (isPage) PAGE_MAX_RETRIES else IMAGE_MAX_RETRIES
             val baseDelay = if (isPage) PAGE_BACKOFF_MS else IMAGE_BACKOFF_MS
+            var timeoutRetries = 0
+            fun proceedWithTimeoutRetry(): Response {
+                while (true) {
+                    try {
+                        return chain.proceed(req)
+                    } catch (e: SocketTimeoutException) {
+                        if (!isPage) throw e
+                        if (timeoutRetries >= PAGE_TIMEOUT_RETRIES) {
+                            throw SocketTimeoutException(
+                                "站点页面直连超时（${req.url}）：已重试一次，请确认当前网络能直连原站",
+                            ).apply { initCause(e) }
+                        }
+                        timeoutRetries++
+                        Thread.sleep(PAGE_TIMEOUT_BACKOFF_MS)
+                    }
+                }
+            }
 
-            var response = chain.proceed(req)
+            var response = proceedWithTimeoutRetry()
             var attempt = 0
             while (!response.isSuccessful && response.code >= 500 && attempt < maxRetries) {
                 // 先关闭旧响应，再退避重试
                 response.close()
                 Thread.sleep(baseDelay shl attempt)
                 attempt++
-                // 重试期间若连接失败，直接抛出（保持与常规网络失败一致的失败语义）
-                response = chain.proceed(req)
+                response = proceedWithTimeoutRetry()
             }
             return response
         }
@@ -1296,6 +1306,8 @@ class LaiManHua : HttpSource() {
         companion object {
             private const val PAGE_MAX_RETRIES = 2
             private const val PAGE_BACKOFF_MS = 800L
+            private const val PAGE_TIMEOUT_RETRIES = 1
+            private const val PAGE_TIMEOUT_BACKOFF_MS = 350L
             private const val IMAGE_MAX_RETRIES = 1
             private const val IMAGE_BACKOFF_MS = 250L
         }

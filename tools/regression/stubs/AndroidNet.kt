@@ -18,9 +18,12 @@ open class Network {
     open fun getAllByName(host: String): Array<InetAddress> = InetAddress.getAllByName(host)
 }
 
-class NetworkCapabilities {
-    fun hasCapability(capability: Int): Boolean = false
-    fun hasTransport(transportType: Int): Boolean = false
+class NetworkCapabilities(
+    private val capabilities: Set<Int> = emptySet(),
+    private val transports: Set<Int> = emptySet(),
+) {
+    fun hasCapability(capability: Int): Boolean = capability in capabilities
+    fun hasTransport(transportType: Int): Boolean = transportType in transports
 
     companion object {
         const val NET_CAPABILITY_INTERNET = 12

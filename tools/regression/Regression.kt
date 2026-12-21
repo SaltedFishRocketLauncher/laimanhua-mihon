@@ -1,5 +1,10 @@
 package eu.kanade.tachiyomi.extension.zh.laimanhua
 
+import android.content.Context
+import android.net.ConnectivityManager
+import android.net.Network
+import android.net.NetworkCapabilities
+import android.os.Build
 import eu.kanade.tachiyomi.source.model.FilterList
 import eu.kanade.tachiyomi.source.model.SManga
 import okhttp3.Call
@@ -11,6 +16,7 @@ import okhttp3.Request
 import okhttp3.Response
 import okhttp3.ResponseBody.Companion.toResponseBody
 import java.net.Proxy
+import java.net.SocketTimeoutException
 import java.nio.charset.Charset
 import java.util.concurrent.TimeUnit
 
@@ -491,6 +497,64 @@ object Regression {
             val c = h.chaptersParse(response(r, html))
             require(c.size == 1) { "size=${c.size}" }
         }
+        check("page GET retries one transient socket timeout") {
+            val cls = Class.forName(
+                "eu.kanade.tachiyomi.extension.zh.laimanhua.LaiManHua\$RetryInterceptor",
+            )
+            val ctor = cls.declaredConstructors.first { it.parameterCount == 1 }
+            ctor.isAccessible = true
+            val interceptor = ctor.newInstance("www.laimanhua88.com") as Interceptor
+            val req = Request.Builder()
+                .url("https://www.laimanhua88.com/kanmanhua/zaixian_hit.html").build()
+            var attempts = 0
+            val result = interceptor.intercept(FakeChain(req) { r ->
+                attempts++
+                if (attempts == 1) throw SocketTimeoutException("first attempt timed out")
+                response(r, "ok")
+            })
+            require(result.isSuccessful && attempts == 2) { "attempts=$attempts" }
+        }
+        check("page GET stops after one additional socket timeout") {
+            val cls = Class.forName(
+                "eu.kanade.tachiyomi.extension.zh.laimanhua.LaiManHua\$RetryInterceptor",
+            )
+            val ctor = cls.declaredConstructors.first { it.parameterCount == 1 }
+            ctor.isAccessible = true
+            val interceptor = ctor.newInstance("www.laimanhua88.com") as Interceptor
+            val req = Request.Builder()
+                .url("https://www.laimanhua88.com/kanmanhua/zaixian_hit.html").build()
+            var attempts = 0
+            val error = thrown {
+                interceptor.intercept(FakeChain(req) { _ ->
+                    attempts++
+                    throw SocketTimeoutException("site did not respond")
+                })
+            }
+            require(error is SocketTimeoutException && attempts == 2 &&
+                error.message.orEmpty().contains("已重试一次") &&
+                error.message.orEmpty().contains("zaixian_hit.html")) {
+                "error=$error attempts=$attempts"
+            }
+        }
+        check("image GET does not retry socket timeout at page layer") {
+            val cls = Class.forName(
+                "eu.kanade.tachiyomi.extension.zh.laimanhua.LaiManHua\$RetryInterceptor",
+            )
+            val ctor = cls.declaredConstructors.first { it.parameterCount == 1 }
+            ctor.isAccessible = true
+            val interceptor = ctor.newInstance("www.laimanhua88.com") as Interceptor
+            val req = Request.Builder().url("https://mhpic5eer.tgmhfc.uk/p/1.jpg").build()
+            var attempts = 0
+            val error = thrown {
+                interceptor.intercept(FakeChain(req) { _ ->
+                    attempts++
+                    throw SocketTimeoutException("image timed out")
+                })
+            }
+            require(error is SocketTimeoutException && attempts == 1) {
+                "error=$error attempts=$attempts"
+            }
+        }
         check("client bypasses http proxy by default") {
             val h = Harness()
             require(h.client.proxy === Proxy.NO_PROXY) { "proxy=${h.client.proxy}" }
@@ -512,6 +576,48 @@ object Regression {
             )
             require(resp.isSuccessful) { "code=${resp.code}" }
             require(seen == listOf(req.url.toString())) { "seen=$seen" }
+        }
+        check("VPN without underlying direct network fails without proxy fallback") {
+            val vpn = object : Network() {}
+            val cm = object : ConnectivityManager() {
+                override val activeNetwork: Network = vpn
+                override val allNetworks: Array<Network> = arrayOf(vpn)
+                override fun getNetworkCapabilities(network: Network): NetworkCapabilities =
+                    NetworkCapabilities(
+                        setOf(NetworkCapabilities.NET_CAPABILITY_INTERNET),
+                        setOf(NetworkCapabilities.TRANSPORT_VPN),
+                    )
+            }
+            val context = object : Context() {
+                override fun getSystemService(name: String): Any? = cm
+            }
+            val baseClient = okhttp3.OkHttpClient.Builder().addInterceptor(object : Interceptor {
+                private val appContext: Context = context
+                override fun intercept(chain: Interceptor.Chain): Response = chain.proceed(chain.request())
+            }).build()
+            val cls = Class.forName(
+                "eu.kanade.tachiyomi.extension.zh.laimanhua.LaiManHua\$DirectNetworkInterceptor",
+            )
+            val ctor = cls.declaredConstructors.first { it.parameterCount == 1 }
+            ctor.isAccessible = true
+            val interceptor = ctor.newInstance(baseClient) as Interceptor
+            val req = Request.Builder().url("https://www.laimanhua88.com/kanmanhua/zaixian_hit.html").build()
+            var proceeded = 0
+            val oldSdk = Build.VERSION.SDK_INT
+            try {
+                Build.VERSION.SDK_INT = 34
+                val error = thrown {
+                    interceptor.intercept(FakeChain(req) { r ->
+                        proceeded++
+                        response(r, "unexpected fallback")
+                    })
+                }
+                require(error is java.io.IOException && error.message.orEmpty().contains("VPN 下无法建立直连") && proceeded == 0) {
+                    "error=$error proceeded=$proceeded"
+                }
+            } finally {
+                Build.VERSION.SDK_INT = oldSdk
+            }
         }
         check("image host fallback switches on 404") {
             val hosts = listOf("https://img-a.example", "https://img-b.example")
@@ -541,7 +647,7 @@ object Regression {
             require(seen == listOf("img-a.example", "img-b.example")) { "seen=$seen" }
         }
 
-        println("RESULT passed=$passed failed=$failed total=33")
+        println("RESULT passed=$passed failed=$failed total=37")
         if (failed > 0) kotlin.system.exitProcess(1)
     }
 }
