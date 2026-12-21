@@ -4,3 +4,7 @@ build/
 .gradle/
 .idea/
 local.properties
+
+# Windows 下运行回归产生的临时目录
+/tmp/
+*.log

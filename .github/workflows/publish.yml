@@ -66,8 +66,10 @@ jobs:
             'og:title|class="title"' 'og:novel:category|剧情类别' '/kanmanhua/[^"/]+/[0-9]{4,}\.html'
           check_page "最新更新" "${BASE_URL}/kanmanhua/zaixian_recent.html" \
             'updateList' 'class="[^"]*video'
-          check_page "字母索引" "${BASE_URL}/kanmanhua/d.html" \
-            'dmList' '<dl'
+          # 旧 /kanmanhua/d.html 已返回 404；新模板使用站点实际搜索页。
+          # 不绑定具体作品：某部漫画下架不该阻断构建，只校验「搜索页仍返回结果条目」。
+          check_page "搜索页" "${BASE_URL}/statics/search.aspx?key=%E4%B8%80%E4%BA%BA" \
+            'dmList' 'class="fl cover"' '/kanmanhua/[^"/]+/'
           check_page "榜单" "${BASE_URL}/kanmanhua/zaixian_hit.html" \
             'allTop' 'vtip'
           if [ "$FAIL" -ne 0 ]; then

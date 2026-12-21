@@ -1,0 +1,69 @@
+name: Bug report
+description: 报告解析失败、图片不显示、章节缺失等问题
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        请先确认已升级到最新版本（扩展列表下拉刷新）。
+        本站是其他源的备用源，若只是某个源缺章节，不属于本项目的 bug。
+  - type: input
+    id: version
+    attributes:
+      label: 图源版本
+      description: 在 Mihon → 浏览 → 扩展 里能看到，形如 1.4.75
+    validations:
+      required: true
+  - type: input
+    id: mihon-version
+    attributes:
+      label: Mihon 版本
+    validations:
+      required: true
+  - type: dropdown
+    id: scope
+    attributes:
+      label: 出问题的位置
+      options:
+        - 热门
+        - 最新
+        - 搜索
+        - 分类 / 榜单筛选
+        - 详情页
+        - 章节列表
+        - 阅读页（图片）
+        - 其他
+    validations:
+      required: true
+  - type: input
+    id: url
+    attributes:
+      label: 相关链接
+      description: 出问题的作品或章节页地址
+      placeholder: https://www.laimanhua88.com/kanmanhua/xxxx/
+  - type: textarea
+    id: what
+    attributes:
+      label: 现象
+      description: 实际看到了什么，期望是什么
+    validations:
+      required: true
+  - type: dropdown
+    id: network
+    attributes:
+      label: 网络环境
+      description: 图源默认直连，代理/VPN 会影响结果
+      options:
+        - 直连
+        - 开着 VPN
+        - 开着代理软件
+        - 不确定
+    validations:
+      required: true
+  - type: textarea
+    id: extra
+    attributes:
+      label: 补充信息
+      description: 截图、错误弹窗原文、是否稳定复现
+    validations:
+      required: false

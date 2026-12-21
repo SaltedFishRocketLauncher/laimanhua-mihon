@@ -1,0 +1,30 @@
+name: Site change
+description: 站点改版导致解析失效（结构变了、页面 404、图片读不出）
+labels: [site-change]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        这类问题优先看 CI 的站点哨兵是否已变红。
+        如果哨兵仍然绿但功能坏了，说明哨兵检查的标记不再覆盖真实结构，需要同步更新。
+  - type: input
+    id: page
+    attributes:
+      label: 出问题的页面地址
+      placeholder: https://www.laimanhua88.com/kanmanhua/xxxx/
+    validations:
+      required: true
+  - type: textarea
+    id: broken
+    attributes:
+      label: 失效的功能
+      description: 例如「详情页无封面」「阅读页 0 张图」「搜索一直空」
+    validations:
+      required: true
+  - type: textarea
+    id: snippet
+    attributes:
+      label: 页面片段
+      description: 若能提供相关 HTML 片段或截图更好（脱敏后粘贴）
+    validations:
+      required: false

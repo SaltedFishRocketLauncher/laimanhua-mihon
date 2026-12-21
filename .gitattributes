@@ -1,2 +1,7 @@
+# 统一使用 LF，避免 Windows 下 checkout 时把文本换成 CRLF。
+* text=auto eol=lf
+
 # Saved GB18030 pages must keep their exact bytes; do not apply EOL conversion.
 tools/regression/fixtures/*.html -text
+
+*.png binary

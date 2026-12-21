@@ -1,8 +1,15 @@
-基于 laimanhua88.com 的 Mihon 图源，作为其他漫源章节加载不出来时的备用源。
+# 来漫画（laimanhua88）Mihon 图源
+
+[![build](https://github.com/SaltedFishRocketLauncher/laimanhua-mihon/actions/workflows/publish.yml/badge.svg)](https://github.com/SaltedFishRocketLauncher/laimanhua-mihon/actions/workflows/publish.yml)
+
+为 [Mihon](https://mihon.app) / Tachiyomi 写的 Kotlin 图源，站点为 `laimanhua88.com`。
+
+> **定位：备用源。** 主用其他源，某些作品的章节加载不出来时，用这个源补读。
+> 个人自用，不保存漫画内容；漫画版权归原作者及原站点所有，请支持正版。
 
 ## 安装
 
-在 Mihon 的 **设置 → 浏览 → 扩展仓库** 中添加：
+Mihon → **设置 → 浏览 → 扩展仓库** → 添加：
 
 ```
 https://raw.githubusercontent.com/SaltedFishRocketLauncher/laimanhua-mihon/repo/index.pb
@@ -10,12 +17,44 @@ https://raw.githubusercontent.com/SaltedFishRocketLauncher/laimanhua-mihon/repo/
 
 回到 **浏览 → 扩展**，下拉刷新，找到「来漫画」安装。
 
-> 使用 `index.pb` 索引；更新时如提示签名冲突，先移除旧版本再安装。
+- 使用 `index.pb` 索引（Mihon 已不再支持旧的 `index.min.json` 商店 URL）。
+- 签名固定，升级时若提示签名冲突，先移除旧版本再安装。
 
 ## 更新
 
-Mihon 扩展列表下拉刷新即可。
+扩展列表下拉刷新即可，版本号随提交数递增。
 
-## 说明
+## 功能
 
-个人自用，不保存漫画内容。漫画版权归原作者及原站点所有，请支持正版。
+| 分类 | 能力 |
+|---|---|
+| 热门 | `zaixian_hit.html` 15 个风云榜合并去重 |
+| 最新 | `zaixian_recent.html` 单页 |
+| 搜索 | 站内 `/statics/search.aspx`，支持标题中间词与分页 |
+| 筛选 | 浏览视图（排行 / 分类）、15 个榜单、17 个分类，分类页可翻页 |
+| 详情 | OG 标签优先，缺标签时回退 DOM；自动识别 GB18030 / UTF-8 |
+| 章节 | `div.plist` → `#chapterList` → 正则三级兜底，按章节号去重 |
+| 图片 | `picTree` / `qTcms_S_m_murl_e` 内联列表解码，三台 CDN 自动切换，每页独立 Referer |
+
+网络层：默认直连（绕过系统代理）、IPv4 优先、5xx 分级退避、图片主机失败自动切换、详情与章节请求单飞合并。
+
+## 已知限制
+
+- 依赖 extensions-lib 1.4.2.1（JitPack 上无更高版本），沿用已废弃的 `HttpSource` 旧 API；suspend 迁移需等依赖可用后独立立项。
+- 图片列表由站点脚本内联生成，站点改模板时需要跟进解析。
+
+## 开发
+
+见 [CONTRIBUTING.md](CONTRIBUTING.md)。本地回归（不需要 Android SDK）：
+
+```bash
+bash tools/regression/run.sh          # Linux / macOS / Git Bash
+```
+
+```powershell
+pwsh tools/regression/run.ps1         # Windows，可用 -JdkPath / -KotlinJar 指定工具链
+```
+
+## 许可
+
+[MIT](LICENSE)。图源代码可自由使用；漫画内容版权归原作者与原站点，本项目不主张任何权利。

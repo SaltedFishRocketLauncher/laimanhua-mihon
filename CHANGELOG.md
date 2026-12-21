@@ -1,5 +1,13 @@
 # 变更记录
 
+## 1.4.75
+
+- 修复新版站点搜索 HTTP 404：旧字母页 `/kanmanhua/{字母}.html` 已失效，改用实测可用的 `/statics/search.aspx?key=…&page=…`。
+- 解析新版 UTF-8 搜索结果及 `NewPages` 分页，支持标题中间词，不再依赖首字拼音或批量抓字母页。
+- CI 搜索页哨兵改为检查实际搜索入口；以“一人”两页、“斗罗大陆”和无结果页为样本，38 项 JVM 回归通过。
+- 补 MIT 许可证、贡献指南、Issue 模板与站点改版排查手册。
+- 新增 Windows 回归入口 `tools/regression/run.ps1`，与 `run.sh` 共用缓存目录，无需 bash/cygpath。
+
 ## 1.4.74
 
 - 热门、最新、搜索等站点页面 GET 遇到瞬时 `SocketTimeoutException` 时限重试一次；持续超时改为明确提示直连不可用及请求地址。

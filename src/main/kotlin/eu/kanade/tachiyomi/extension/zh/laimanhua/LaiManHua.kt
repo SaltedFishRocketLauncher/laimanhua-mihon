@@ -32,8 +32,6 @@ import java.net.Inet4Address
 import java.net.InetAddress
 import java.net.Proxy
 import java.net.SocketTimeoutException
-import java.net.URLDecoder
-import java.net.URLEncoder
 import java.nio.charset.Charset
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
@@ -577,13 +575,9 @@ class LaiManHua : HttpSource() {
      * 「浏览视图」决定数据源（排行 / 分类），对应下拉在各自视图内过滤。
      * 有搜索词时优先走搜索。
      *
-     * 搜索上下文必须无共享状态：Mihon 会并发请求，响应也可能乱序或重试。
-     * 首字母、关键词保存在 URL fragment 中随请求走，不发送给服务器。
-     *
-     * 站点本身没有可用的关键词搜索接口（原 /cse1/search/、/cse/search/ 均失效），
-     * 这里只能查 /kanmanhua/{a-z}.html 的字母索引页，并在本地按标题包含关系过滤。
-     * 只请求关键词首字对应的单个字母页；无命中直接返回空，避免批量抓取 26 个大页面
-     * 把移动网络拖到 SocketTimeout。
+     * 站点当前的 /statics/search.aspx 支持关键词与 page 分页；使用站点实际搜索结果，
+     * 不再访问已返回 404 的旧字母索引。关键词放在请求 URL 中而不是共享状态，
+     * 确保并发搜索/乱序响应各自解析正确。
      */
     override fun searchMangaRequest(page: Int, query: String, filters: FilterList): Request {
         val mode = filters.filterIsInstance<BrowseModeFilter>().firstOrNull()?.state ?: MODE_RANK
@@ -600,13 +594,10 @@ class LaiManHua : HttpSource() {
             return GET("$baseUrl/kanmanhua/zaixian_hit.html#rank=$rank", headers)
         }
 
-        // 官方 /cse1/search/、/cse/search/ 不可用，只能查 /kanmanhua/{a-z}.html 的
-        // 字母索引页。按标题首字的拼音取单个字母页，parse 阶段在本地过滤标题。
-        val keyword = query.trim()
-        val firstLetter = pinyinInitial(keyword.firstOrNull()) ?: "a"
-        val encodedQuery = URLEncoder.encode(keyword, "UTF-8")
-        val url = ("$baseUrl/kanmanhua/$firstLetter.html").toHttpUrl().newBuilder()
-            .encodedFragment("q=$encodedQuery")
+        // 新模板的站内搜索页支持关键词与分页，旧的 /kanmanhua/{a-z}.html 已返回 404。
+        val url = ("$baseUrl/statics/search.aspx").toHttpUrl().newBuilder()
+            .addQueryParameter("key", query.trim())
+            .apply { if (safePage > 1) addQueryParameter("page", safePage.toString()) }
             .build()
         return GET(url.toString(), headers)
     }
@@ -624,23 +615,21 @@ class LaiManHua : HttpSource() {
         }
 
         val document = parseBody(response)
-        val keyword = fragment.takeIf { it.startsWith("q=") }?.let {
-            // 构造时用 encodedFragment，因此这里得到未二次编码的 q=%xx；
-            // URLDecoder 同时处理 UTF-8 百分号编码与空格对应的 +。
-            URLDecoder.decode(it.removePrefix("q="), "UTF-8")
+        if (requestUrl.encodedPath == "/statics/search.aspx") {
+            val list = document.selectFirst("div.dmList")
+                ?: throw SiteChangedException("未找到搜索列表 div.dmList", requestUrl.toString())
+            val mangas = parseMangaList(list.select("li")).map { toSearchManga(it) }
+            val currentPage = requestUrl.queryParameter("page")?.toIntOrNull() ?: 1
+            // 新搜索页的分页在 div.NewPages；只认确实指向下一页的链接。
+            val hasNext = mangas.isNotEmpty() && document.select("div.NewPages a[href]").any { a ->
+                a.text().trim() == "下一页" &&
+                    Regex("(?:[?&])page=(\\d+)(?:&|$)").find(a.attr("href"))
+                        ?.groupValues?.get(1)?.toIntOrNull() == currentPage + 1
+            }
+            return MangasPage(mangas, hasNext)
         }
 
-        // 分类页 / 字母索引页共用同一套 DOM（div.dmList li）。
-        // 关键词来自该响应自己的 URL，不能读取另一并发搜索留下的全局字段。
         val lis = document.select("div.dmList li")
-        if (keyword != null) {
-            val entries = parseLetterEntries(document, requestUrl.toString())
-            // 站点没有搜索接口，只在当前首字母索引页内做本地标题匹配。
-            // 未命中直接返回空第一页；不再并发抓其余 25 个字母页，避免超时。
-            val matches = entries.filter { it.title.contains(keyword, ignoreCase = true) }
-            return MangasPage(matches.map { toSearchManga(it) }, false)
-        }
-
         if (lis.isEmpty()) {
             throw SiteChangedException("未找到分类列表 div.dmList", requestUrl.toString())
         }
@@ -652,7 +641,7 @@ class LaiManHua : HttpSource() {
 
     private data class MangaListEntry(val title: String, val path: String, val thumbnail: String)
 
-    /** 分类/字母索引条目的统一解析：标题、作品路径和封面必须来自同一个 li。 */
+    /** 分类/搜索条目的统一解析：标题、作品路径和封面必须来自同一个 li。 */
     private fun parseMangaList(lis: org.jsoup.select.Elements): List<MangaListEntry> =
         lis.mapNotNull { li ->
             val a = li.selectFirst("dl dt a[href]") ?: return@mapNotNull null
@@ -666,20 +655,13 @@ class LaiManHua : HttpSource() {
             )
         }
 
-    /** 把缓存条目转成 SManga */
+    /** 把列表条目转成 SManga */
     private fun toSearchManga(item: MangaListEntry): SManga {
         val manga = SManga.create()
         manga.title = item.title
         manga.url = item.path
         manga.thumbnail_url = item.thumbnail
         return manga
-    }
-
-    /** 解析字母索引页；保留“div.dmList 存在但为空”视为该字母暂无作品。 */
-    private fun parseLetterEntries(document: Document, url: String): List<MangaListEntry> {
-        val dmList = document.selectFirst("div.dmList")
-            ?: throw SiteChangedException("未找到字母索引列表 div.dmList", url)
-        return parseMangaList(dmList.select("li"))
     }
 
     /**
@@ -805,33 +787,6 @@ class LaiManHua : HttpSource() {
         return -1f
     }
 
-    /**
-     * 取汉字/字母的拼音首字母，用于定位字母索引页。
-     *
-     * GB2312 一级汉字区（0xB0A1-0xD7F9）按拼音排序，故可用一张分段边界表
-     * 把汉字编码映射到首字母，无需引入拼音库。
-     * 边界表由 pypinyin 对一级字库逐字生成并校验：
-     *   一->y 大->d 死->s 进->j 火->h 妖->y 海->h 斗->d
-     */
-    private fun pinyinInitial(ch: Char?): String? {
-        if (ch == null) return null
-        if (ch.isLetter() && ch.code < 128) return ch.lowercaseChar().toString()
-        val bytes = try {
-            ch.toString().toByteArray(charset("GB2312"))
-        } catch (_: Exception) {
-            return null
-        }
-        if (bytes.size != 2) return null
-        val code = ((bytes[0].toInt() and 0xFF) shl 8) or (bytes[1].toInt() and 0xFF)
-        if (code < 0xB0A1 || code > 0xD7F9) return null
-
-        var letter = 'a'
-        for (pair in PINYIN_BOUNDS) {
-            if (code >= pair.first) letter = pair.second else break
-        }
-        return letter.toString()
-    }
-
     companion object {
         private val IMAGE_HOSTS = listOf(
             "https://mhpic5eer.tgmhfc.uk",
@@ -841,7 +796,6 @@ class LaiManHua : HttpSource() {
 
         private const val MODE_RANK = 0
         private const val MODE_CATEGORY = 1
-        private const val SEARCH_LETTERS = "abcdefghijklmnopqrstuvwxyz"
 
         // 章节号解析：预编译，避免 600+ 章每章重复编译三个正则。
         private val CHAPTER_RANGE_RE = Regex("第\\s*(\\d+)\\s*[-~至]\\s*\\d+\\s*[话話集卷回]")
@@ -891,26 +845,6 @@ class LaiManHua : HttpSource() {
             "shenghuo", "qita", "zhanzheng",
         )
 
-        /**
-         * GB2312 一级汉字 -> 拼音首字母的分段边界（起始码, 字母）。
-         * 由 pypinyin 对 0xB0A1-0xD7F9 逐字生成，共 61 段。
-         * 用法：取第一个 code >= 起始码 的字母。
-         */
-        private val PINYIN_BOUNDS = arrayOf(
-            0xB0A1 to 'a', 0xB0C5 to 'b', 0xB1D9 to 'p', 0xB1DA to 'b', 0xB2B4 to 'p',
-            0xB2B5 to 'b', 0xB2C1 to 'c', 0xB3A4 to 'z', 0xB3A5 to 'c', 0xB3D7 to 's',
-            0xB3D8 to 'c', 0xB4EE to 'd', 0xB6EA to 'e', 0xB7A2 to 'f', 0xB8AC to 'p',
-            0xB8AD to 'f', 0xB8C1 to 'g', 0xB8F2 to 'h', 0xB8F3 to 'g', 0xB9FE to 'h',
-            0xBBF7 to 'j', 0xBCF7 to 'k', 0xBCF8 to 'j', 0xBFA6 to 'k', 0xBFA9 to 'g',
-            0xBFAA to 'k', 0xBFFE to 'g', 0xC0A1 to 'k', 0xC0AC to 'l', 0xC2E8 to 'm',
-            0xC4C3 to 'n', 0xC5B6 to 'o', 0xC5BE to 'p', 0xC6DA to 'q', 0xC7D1 to 'j',
-            0xC7D2 to 'q', 0xC8B2 to 'g', 0xC8B3 to 'q', 0xC8BB to 'r', 0xC8F6 to 's',
-            0xCBC5 to 'c', 0xCBC6 to 's', 0xCBFA to 't', 0xCDDA to 'w', 0xCEF4 to 'x',
-            0xCFC3 to 's', 0xCFC4 to 'x', 0xD0F3 to 'c', 0xD0F4 to 'x', 0xD1B9 to 'y',
-            0xD3F5 to 'x', 0xD3F6 to 'y', 0xD4D1 to 'z', 0xD4F8 to 'c', 0xD4F9 to 'z',
-            0xD4FE to 'y', 0xD5A1 to 'z', 0xD5B7 to 'n', 0xD5B8 to 'z', 0xD7B5 to 'c',
-            0xD7B6 to 'z',
-        )
     }
 
     /** 已探测可用的图片主机及探测时间 */

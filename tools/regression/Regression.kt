@@ -183,8 +183,11 @@ object Regression {
         val detail = live.resolve("live-detail.html").readBytes().toString(gb18030)
         val chapter = live.resolve("live-chapter.html").readBytes().toString(gb18030)
         val rank = live.resolve("live-rank.html").readBytes().toString(gb18030)
-        val z = live.resolve("live-letter-z.html").readBytes().toString(gb18030)
-        val dLetter = live.resolve("live-letter-d.html").readBytes().toString(gb18030)
+        val yiren1 = live.resolve("live-search-yiren-1.html").readBytes()
+        val yiren2 = live.resolve("live-search-yiren-2.html").readBytes()
+        val douluoSearch = live.resolve("live-search-douluo.html").readBytes()
+        val emptySearch = live.resolve("live-search-empty.html").readBytes()
+        val utf8Headers = Headers.Builder().add("Content-Type", "text/html; charset=utf-8").build()
         val filters = FilterList()
 
         check("latest uses real recent page") {
@@ -197,48 +200,51 @@ object Regression {
             require(p.mangas.first().thumbnail_url!!.contains("miyeye.cn"))
             require(!p.hasNextPage)
         }
-        check("query and rank fragments stay out of HTTP target") {
+        check("search query and page are sent to live endpoint") {
             val h = Harness()
-            val r = h.request(1, "\u6597\u7834 \u82cd\u7a79", filters)
-            require(r.url.query == null) { "query=${r.url.query}" }
-            require(r.url.encodedPath.endsWith("/d.html"))
-            require(
-                r.url.encodedFragment ==
-                    "q=" + java.net.URLEncoder.encode("\u6597\u7834 \u82cd\u7a79", "UTF-8"),
-            )
+            val r1 = h.request(1, "\u4e00\u4eba", filters)
+            val r2 = h.request(2, "\u4e00\u4eba", filters)
+            require(r1.url.encodedPath == "/statics/search.aspx" && r1.url.fragment == null)
+            require(r1.url.queryParameter("key") == "\u4e00\u4eba" && r1.url.queryParameter("page") == null)
+            require(r2.url.queryParameter("key") == "\u4e00\u4eba" && r2.url.queryParameter("page") == "2")
+            require(h.request(1, " \u6597\u7f57\u5927\u9646 ").url.queryParameter("key") == "\u6597\u7f57\u5927\u9646")
             val rankRequest = h.requestWithMode(1, 0, rank = 2)
             require(rankRequest.url.query == null && rankRequest.url.fragment == "rank=2")
         }
-        check("query yi ren maps to y index and matches title") {
+        check("search yi ren first page uses live UTF-8 results") {
             val h = Harness()
             val r = h.request(1, "\u4e00\u4eba", filters)
-            require(r.url.encodedPath.endsWith("/y.html")) { "url=${r.url}" }
-            val html = "<html><body><div class=\"dmList\"><ul><li>" +
-                "<p class=\"cover\"><img src=\"https://p.miyeye.cn/cover.jpg\"></p>" +
-                "<dl><dt><a href=\"/kanmanhua/yirenzhixia/\" title=\"\u4e00\u4eba\u4e4b\u4e0b\uff08\u5f02\u4eba\uff09\">\u4e00\u4eba\u4e4b\u4e0b\uff08\u5f02\u4eba\uff09</a></dt></dl>" +
-                "</li></ul></div></body></html>"
-            val p = h.parse(response(r, html))
-            require(p.mangas.size == 1) { "size=${p.mangas.size}" }
+            val p = h.parse(responseRaw(r, yiren1, headers = utf8Headers))
+            require(p.mangas.size == 30) { "size=${p.mangas.size}" }
             require(p.mangas[0].title == "\u4e00\u4eba\u4e4b\u4e0b\uff08\u5f02\u4eba\uff09") {
                 "title=${p.mangas[0].title}"
             }
-            require(p.mangas[0].url == "/kanmanhua/yirenzhixia/") { "url=${p.mangas[0].url}" }
-            require(!p.hasNextPage)
+            require(p.mangas[0].url == "/kanmanhua/25470/") { "url=${p.mangas[0].url}" }
+            require(p.mangas[0].thumbnail_url!!.contains("p.miyeye.cn"))
+            require(p.hasNextPage)
+        }
+        check("search yi ren second page terminates") {
+            val h = Harness()
+            val r = h.request(2, "\u4e00\u4eba", filters)
+            val p = h.parse(responseRaw(r, yiren2, headers = utf8Headers))
+            require(p.mangas.size == 13 && !p.hasNextPage) {
+                "size=${p.mangas.size} next=${p.hasNextPage}"
+            }
         }
         check("search with no match returns empty first page") {
             val h = Harness()
-            val r = h.request(1, "zzz", filters)
-            val p = h.parse(response(r, z))
+            val r = h.request(1, "\u4e0d\u5b58\u5728\u7684\u6f2b\u753b\u6d4b\u8bd5\u8bcd", filters)
+            val p = h.parse(responseRaw(r, emptySearch, headers = utf8Headers))
             require(p.mangas.isEmpty() && !p.hasNextPage) {
                 "size=${p.mangas.size} next=${p.hasNextPage}"
             }
         }
-        check("primary hit stops pagination") {
+        check("search douluo uses live results without pagination") {
             val h = Harness()
-            val r = h.request(1, "\u6597\u7834\u82cd\u7a79", filters)
-            val p = h.parse(response(r, dLetter))
-            require(p.mangas.any { it.title == "\u6597\u7834\u82cd\u7a79" })
-            require(!p.hasNextPage)
+            val r = h.request(1, "\u6597\u7f57\u5927\u9646", filters)
+            val p = h.parse(responseRaw(r, douluoSearch, headers = utf8Headers))
+            require(p.mangas.size == 12 && !p.hasNextPage) { "size=${p.mangas.size} next=${p.hasNextPage}" }
+            require(p.mangas.any { it.title == "\u6597\u7f57\u5927\u96462\u7edd\u4e16\u5510\u95e8" && it.url == "/kanmanhua/11140/" })
         }
         check("category current page resets rank") {
             val h = Harness()
@@ -256,16 +262,14 @@ object Regression {
         }
         check("two out-of-order searches keep own query") {
             val h = Harness()
-            val zr = h.request(1, "\u732a", filters)
-            val dr = h.request(1, "\u6597\u7834\u82cd\u7a79", filters)
-            val dp = h.parse(response(dr, dLetter))
-            val zp = h.parse(response(zr, z))
-            require(dp.mangas.all { it.title.contains("\u6597\u7834\u82cd\u7a79") }) {
-                "dp=${dp.mangas.map { it.title }.take(4)} dr=$dr"
-            }
-            require(zp.mangas.isNotEmpty() && zp.mangas.all { it.title.contains("\u732a") }) {
-                "zp=" + zp.mangas.take(4).map { it.title.map { c -> c.code } }
-            }
+            val first = h.request(1, "\u4e00\u4eba", filters)
+            val other = h.request(1, "\u6597\u7f57\u5927\u9646", filters)
+            val pOther = h.parse(responseRaw(other, douluoSearch, headers = utf8Headers))
+            val pFirst = h.parse(responseRaw(first, yiren1, headers = utf8Headers))
+            require(pOther.mangas.any { it.url == "/kanmanhua/11140/" })
+            require(pFirst.mangas.any { it.url == "/kanmanhua/25470/" })
+            require(first.url.queryParameter("key") == "\u4e00\u4eba")
+            require(other.url.queryParameter("key") == "\u6597\u7f57\u5927\u9646")
         }
         check("two out-of-order ranks keep own selection") {
             val h = Harness()
@@ -280,20 +284,21 @@ object Regression {
         }
         check("repeated search page is idempotent") {
             val h = Harness()
-            val r1 = h.request(1, "\u732a", filters)
-            val r2 = h.request(1, "\u732a", filters)
+            val r1 = h.request(1, "\u4e00\u4eba", filters)
+            val r2 = h.request(1, "\u4e00\u4eba", filters)
             require(r1.url == r2.url)
-            val a = h.parse(response(r1, z))
-            val b = h.parse(response(r2, z))
+            val a = h.parse(responseRaw(r1, yiren1, headers = utf8Headers))
+            val b = h.parse(responseRaw(r2, yiren1, headers = utf8Headers))
             require(a.mangas.map { it.url } == b.mangas.map { it.url })
         }
         check("new search cannot invalidate previous response") {
             val h = Harness()
-            val old = h.request(1, "\u732a", filters)
-            val new = h.request(1, "\u6597\u7834\u82cd\u7a79", filters)
-            val p = h.parse(response(old, z))
-            require(p.mangas.any { it.title == "\u732a\u7684\u590d\u4ec7" })
-            require(h.parse(response(new, dLetter)).mangas.any { it.title == "\u6597\u7834\u82cd\u7a79" })
+            val old = h.request(1, "\u4e00\u4eba", filters)
+            val new = h.request(1, "\u6597\u7f57\u5927\u9646", filters)
+            val p = h.parse(responseRaw(old, yiren1, headers = utf8Headers))
+            require(p.mangas.any { it.url == "/kanmanhua/25470/" })
+            require(h.parse(responseRaw(new, douluoSearch, headers = utf8Headers))
+                .mangas.any { it.url == "/kanmanhua/11140/" })
         }
         check("URL normalization and host boundary") {
             val h = Harness()
@@ -309,11 +314,14 @@ object Regression {
                 .map { ref.invoke(companion, it, host) as Boolean }
             require(actual == listOf(true, false, false)) { "hostResults=$actual" }
         }
-        check("search real z index") {
+        check("live search includes middle-of-title matches") {
             val h = Harness()
-            val r = h.request(1, "\u732a", filters)
-            val p = h.parse(response(r, z))
-            require(p.mangas.any { it.title == "\u732a\u7684\u590d\u4ec7" })
+            val r = h.request(1, "\u4e00\u4eba", filters)
+            val p = h.parse(responseRaw(r, yiren1, headers = utf8Headers))
+            require(p.mangas.any {
+                it.title.contains("\u6211\u4e00\u4eba\u5373\u5929\u707e") &&
+                    it.url == "/kanmanhua/quanminwanglingzhaohuanshiwoyirenjitianzai/"
+            })
         }
         check("popular merges all rank blocks") {
             val h = Harness()
@@ -647,7 +655,7 @@ object Regression {
             require(seen == listOf("img-a.example", "img-b.example")) { "seen=$seen" }
         }
 
-        println("RESULT passed=$passed failed=$failed total=37")
+        println("RESULT passed=$passed failed=$failed total=38")
         if (failed > 0) kotlin.system.exitProcess(1)
     }
 }

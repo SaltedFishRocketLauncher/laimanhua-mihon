@@ -1,0 +1,5 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Mihon 使用问题
+    url: https://github.com/mihonapp/mihon/discussions
+    about: 安装、书架、阅读器等 Mihon 自身的问题，请去 Mihon 仓库
