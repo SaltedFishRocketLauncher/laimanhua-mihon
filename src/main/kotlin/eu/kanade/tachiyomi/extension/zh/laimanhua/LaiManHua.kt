@@ -816,19 +816,6 @@ class LaiManHua : HttpSource() {
         private const val HTML_CACHE_TTL_MS = 4 * 60 * 60 * 1000L
         private const val HTML_CACHE_MAX = 20
         private const val HTML_CACHE_MAX_BYTES = 16L * 1024 * 1024
-        // 搜索/分类是列表页：搜索页只声明 Cache-Control: private（无 max-age），
-        // 分类页虽有 max-age=14400，但列表逐页翻动，缓存 4 小时会让人看不到新上架作品。
-        // 短缓存只用来抵消连续翻页时的重复回源。
-        private const val LIST_CACHE_TTL_MS = 60_000L
-        private const val LIST_CACHE_MAX = 8
-        private const val LIST_CACHE_MAX_BYTES = 4L * 1024 * 1024
-
-        // 分类分页形如 /kanmanhua/{分类拼音或 zaixian_*}/(数字).html。
-        // 章节页末段是站点内部大 ID（亿级），与这里的小页码不会混淆，但仍按分类名精确匹配。
-        private val CATEGORY_PAGE_RE = Regex(
-            "/kanmanhua/(?:rexue|gedou|kehuan|jingji|gaoxiao|tuili|kongbu|danmei|shaonv" +
-                "|lianai|shenghuo|qita|zhanzheng|zaixian_[a-z]+)/(\\d+)\\.html",
-        )
 
         // 图片主机探测结果缓存：10 分钟内不重复 HEAD
         private const val IMAGE_HOST_TTL_MS = 10 * 60 * 1000L
@@ -871,38 +858,25 @@ class LaiManHua : HttpSource() {
     private var cachedImageHostAt: Long = 0L
 
     /**
-     * 单飞：详情与章节列表在 Mihon 里是并发请求同一个 URL，合并成一次下载。
+     * 单飞 + 缓存：详情与章节列表在 Mihon 里是并发请求同一个 URL，合并成一次下载。
      *
-     * 缓存分两档：
-     * - 详情/章节/榜单页站点声明 `Cache-Control: private, max-age=14400` → 缓存 4 小时；
-     * - 搜索/分类分页虽是列表页（分类页也声明了 max-age=14400），但逐页翻动，
-     *   长缓存会让人看不到新上架作品 → 只做 60 秒短缓存，仅用来抵消连续翻页的重复回源。
+     * 只有这两个流程走 fetchHtml（搜索/榜单/最新由各自的 *Parse 直接读 response），
+     * 所以缓存只需覆盖详情与章节页：站点声明 `Cache-Control: private, max-age=14400`，
+     * 缓存 4 小时与之一致。列表页不缓存——它们本来就是一次性读取，不会重复请求同一 URL。
      */
     private val htmlLocks = ConcurrentHashMap<String, Any>()
     private val htmlCache = ConcurrentHashMap<String, Pair<Long, String>>()
-    private val listCache = ConcurrentHashMap<String, Pair<Long, String>>()
-
-    /** 列表页判定：搜索结果与分类分页都会逐页翻动，不适合长缓存。 */
-    private fun isListPage(url: HttpUrl): Boolean =
-        url.encodedPath == "/statics/search.aspx" || CATEGORY_PAGE_RE.matches(url.encodedPath)
 
     private fun fetchHtml(url: String): String {
-        val parsed = url.toHttpUrl()
-        val listPage = isListPage(parsed)
         val key = url.trimEnd('/')
-        val cache = if (listPage) listCache else htmlCache
-        val ttl = if (listPage) LIST_CACHE_TTL_MS else HTML_CACHE_TTL_MS
-        val max = if (listPage) LIST_CACHE_MAX else HTML_CACHE_MAX
-        val maxBytes = if (listPage) LIST_CACHE_MAX_BYTES else HTML_CACHE_MAX_BYTES
-
         val existing = htmlLocks[key]
         val lock = existing ?: run {
             val newLock = Any()
             htmlLocks.putIfAbsent(key, newLock) ?: newLock
         }
         synchronized(lock) {
-            val cached = cache[key]
-            if (cached != null && System.currentTimeMillis() - cached.first < ttl) {
+            val cached = htmlCache[key]
+            if (cached != null && System.currentTimeMillis() - cached.first < HTML_CACHE_TTL_MS) {
                 return cached.second
             }
             val html = try {
@@ -910,8 +884,8 @@ class LaiManHua : HttpSource() {
             } catch (e: SocketTimeoutException) {
                 throw Exception("请求超时：请切换 Wi-Fi/移动数据后重试（$url）", e)
             }
-            cache[key] = System.currentTimeMillis() to html
-            prune(cache, max, maxBytes)
+            htmlCache[key] = System.currentTimeMillis() to html
+            prune(htmlCache, HTML_CACHE_MAX, HTML_CACHE_MAX_BYTES)
             pruneLocks(key)
             return html
         }
@@ -920,13 +894,13 @@ class LaiManHua : HttpSource() {
     /**
      * 锁对象只用于合并同一 URL 的并发请求，缓存命中后就不再需要。
      * 每访问一个新 URL 都会新建锁，不回收就会随浏览历史无限增长（旧版即有此泄漏）。
-     * 只清理「已经不在缓存里」的锁：被其它线程持有并正在下载的 URL 仍留在缓存之外，
-     * 误删最多让两个请求各自下载一次，不会破坏正确性。
+     * 只清理「已经不在缓存里」的锁：正在下载的 URL 若被误删，最多让两个请求各自下载一次，
+     * 不会破坏正确性。
      */
     private fun pruneLocks(currentKey: String) {
-        if (htmlLocks.size <= (HTML_CACHE_MAX + LIST_CACHE_MAX) * 2) return
+        if (htmlLocks.size <= HTML_CACHE_MAX * 2) return
         htmlLocks.keys
-            .filter { it != currentKey && !htmlCache.containsKey(it) && !listCache.containsKey(it) }
+            .filter { it != currentKey && !htmlCache.containsKey(it) }
             .forEach { htmlLocks.remove(it) }
     }
 

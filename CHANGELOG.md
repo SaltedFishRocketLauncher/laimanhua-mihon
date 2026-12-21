@@ -1,13 +1,22 @@
 # 变更记录
 
+## 1.4.78
+
+- 移除 1.4.76 引入但从未生效的列表页缓存：`fetchHtml()` 只有详情页（`fetchMangaDetails`）与章节页（`fetchChapterList`）两个调用点，搜索、榜单、最新都由各自的 `*Parse(response)` 直接读响应，所以 `LIST_CACHE_*`、`listCache`、`isListPage()`、`CATEGORY_PAGE_RE` 全是死代码。1.4.76 的缓存实际只覆盖详情页与章节页。
+- 随之删除回归里的三条列表页判定用例，`locks are reclaimed` 的阈值改回 `HTML_CACHE_MAX * 2`，用例总数 45 → 42。
+
 ## 1.4.76
 
-- 详情页、章节页、榜单页、最新页按站点声明的 `Cache-Control: private, max-age=14400` 缓存 4 小时，重复打开同一作品不再重新下载整页（实测详情页未压缩 250KB、Brotli 压缩后 33KB，TTFB 0.5~1.2s）。
-- 搜索页与分类分页仍用 60 秒短缓存：搜索页只声明 `Cache-Control: private`（无 max-age），分类页虽声明了 `max-age=14400`，但它是逐页翻动的作品列表，缓存 4 小时会让人看不到新上架的作品；短缓存只用来抵消连续翻页时的重复回源。
+- 详情页与章节页按站点声明的 `Cache-Control: private, max-age=14400` 缓存 4 小时，重复打开同一作品不再重新下载整页（实测详情页未压缩 250KB、Brotli 压缩后 33KB，TTFB 0.5~1.2s）。**注意**：本版同时误加了列表页缓存，但列表页并不经过 `fetchHtml`，那段代码从未执行，已在 1.4.78 移除；榜单页、最新页、搜索页本版并未缓存。
 - 缓存按写入时间淘汰，同时限制条目数与总字节，避免详情页大页面吃光内存。
 - 修复单飞锁对象随访问 URL 无限增长的内存泄漏（每打开一个新页面就留一个锁对象，从不回收）。
 - 修复 `tools/regression/run.ps1` 编译器 classpath 缺 `annotations-13.0.jar` 导致 Kotlin 后端在 IR lowering 阶段崩溃（`NoClassDefFoundError: org/jetbrains/annotations/NotNull`）。
-- 回归扩到 45 项：新增列表页判定、章节页不误判、按条目与按字节淘汰、锁回收五组用例。
+- 回归扩到 45 项：新增按条目与按字节淘汰、锁回收等用例。
+
+## 1.4.77
+
+- 升级 `.github/workflows/publish.yml` 里已弃用的 Actions：`checkout` v4→v7、`setup-java` v4→v6、`setup-python` v5→v7、`cache` v4→v6、`upload-artifact` v4→v7。升级后 CI 日志里的 `Cache service responded with 400`、`Our services aren't available right now` 与弃用告警全部消失。
+- `gradle/actions/setup-gradle` 停在 v5：v6 把缓存功能拆成专有商业组件 `gradle-actions-caching`（不再 MIT，升级即接受 Gradle Terms of Use），与本仓库许可不匹配。
 
 ## 1.4.75
 

@@ -99,12 +99,6 @@ object Regression {
         fun readHtml(response: Response) =
             invoke("readHtml", arrayOf(Response::class.java), response) as String
 
-        fun isListPage(url: String): Boolean = invoke(
-            "isListPage",
-            arrayOf(okhttp3.HttpUrl::class.java),
-            url.toHttpUrl(),
-        ) as Boolean
-
         @Suppress("UNCHECKED_CAST")
         fun locks(): java.util.concurrent.ConcurrentHashMap<String, Any> =
             LaiManHua::class.java.getDeclaredField("htmlLocks")
@@ -693,38 +687,6 @@ object Regression {
 
         // ---- HTML cache policy ----------------------------------------------------
 
-        check("detail and chapter pages get the long cache") {
-            val h = Harness()
-            val pages = listOf(
-                "https://www.laimanhua88.com/kanmanhua/11140/",
-                "https://www.laimanhua88.com/kanmanhua/11140/66194601.html",
-                "https://www.laimanhua88.com/kanmanhua/zaixian_hit.html",
-                "https://www.laimanhua88.com/kanmanhua/zaixian_recent.html",
-            )
-            for (url in pages) {
-                require(!h.isListPage(url)) { "unexpected list page: $url" }
-            }
-        }
-        check("search and category pages get the short cache") {
-            val h = Harness()
-            val pages = listOf(
-                "https://www.laimanhua88.com/statics/search.aspx?key=one",
-                "https://www.laimanhua88.com/statics/search.aspx",
-                "https://www.laimanhua88.com/kanmanhua/rexue/1.html",
-                "https://www.laimanhua88.com/kanmanhua/rexue/27.html",
-                "https://www.laimanhua88.com/kanmanhua/zaixian_rhmh/3.html",
-                "https://www.laimanhua88.com/kanmanhua/lianai/2.html",
-            )
-            for (url in pages) {
-                require(h.isListPage(url)) { "expected list page: $url" }
-            }
-        }
-        check("chapter url is not mistaken for a category page") {
-            val h = Harness()
-            // 章节页末段是站点内部大 ID；分类分页是小数字，两者不能混为一谈。
-            require(!h.isListPage("https://www.laimanhua88.com/kanmanhua/11105/1806104891.html"))
-            require(!h.isListPage("https://www.laimanhua88.com/kanmanhua/11140/2014086.html"))
-        }
         check("prune evicts the oldest entries") {
             val h = Harness()
             val cache = java.util.concurrent.ConcurrentHashMap<String, Pair<Long, String>>()
@@ -757,10 +719,10 @@ object Regression {
             for (i in 1..200) h.locks()["https://example.invalid/page-$i"] = Any()
             h.pruneLocks("https://example.invalid/page-1")
             val size = h.locks().size
-            require(size <= (20 + 8) * 2) { "locks=$size" }
+            require(size <= 20 * 2) { "locks=$size" }
         }
 
-        println("RESULT passed=$passed failed=$failed total=45")
+        println("RESULT passed=$passed failed=$failed total=42")
         if (failed > 0) kotlin.system.exitProcess(1)
     }
 }
