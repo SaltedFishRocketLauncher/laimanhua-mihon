@@ -25,7 +25,7 @@ jobs:
 
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           # 必须完整历史，否则 git rev-list --count HEAD 恒为 1，versionCode 不会递增
           fetch-depth: 0
@@ -79,13 +79,14 @@ jobs:
           echo "源站结构校验通过"
 
       - name: Set up JDK 17
-        uses: actions/setup-java@v4
+        # v1~v4 已被官方标记弃用，README 建议直接升到 v6。
+        uses: actions/setup-java@v6
         with:
           java-version: '17'
           distribution: 'temurin'
 
       - name: Set up Python
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v7
         with:
           python-version: '3.11'
 
@@ -93,7 +94,7 @@ jobs:
         run: pip install --quiet Pillow
 
       - name: Cache JVM regression toolchain
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: |
             ~/.cache/kotlinc
@@ -105,7 +106,9 @@ jobs:
         run: bash tools/regression/run.sh
 
       - name: Setup Gradle 8.2
-        uses: gradle/actions/setup-gradle@v3
+        # 停在 v5：v6 把缓存功能抽成 gradle-actions-caching 专有组件（不再开源，
+        # 升级即视为接受 Gradle 的 Terms of Use），与仓库的 MIT 许可不匹配。
+        uses: gradle/actions/setup-gradle@v5
         with:
           gradle-version: '8.2'
 
@@ -231,7 +234,7 @@ jobs:
 
       - name: Upload APK artifact
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: laimanhua-apk
           path: build/outputs/apk/release/*.apk
@@ -239,7 +242,7 @@ jobs:
 
       - name: Upload build log
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: build-log
           path: build.log
