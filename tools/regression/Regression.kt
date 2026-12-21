@@ -15,6 +15,7 @@ import okhttp3.Protocol
 import okhttp3.Request
 import okhttp3.Response
 import okhttp3.ResponseBody.Companion.toResponseBody
+import okhttp3.HttpUrl.Companion.toHttpUrl
 import java.net.Proxy
 import java.net.SocketTimeoutException
 import java.nio.charset.Charset
@@ -97,6 +98,41 @@ object Regression {
 
         fun readHtml(response: Response) =
             invoke("readHtml", arrayOf(Response::class.java), response) as String
+
+        fun isListPage(url: String): Boolean = invoke(
+            "isListPage",
+            arrayOf(okhttp3.HttpUrl::class.java),
+            url.toHttpUrl(),
+        ) as Boolean
+
+        @Suppress("UNCHECKED_CAST")
+        fun locks(): java.util.concurrent.ConcurrentHashMap<String, Any> =
+            LaiManHua::class.java.getDeclaredField("htmlLocks")
+                .apply { isAccessible = true }
+                .get(source) as java.util.concurrent.ConcurrentHashMap<String, Any>
+
+        fun pruneLocks(key: String) = invoke(
+            "pruneLocks",
+            arrayOf(String::class.java),
+            key,
+        )
+
+        @Suppress("UNCHECKED_CAST")
+        fun prune(
+            cache: MutableMap<String, Pair<Long, String>>,
+            max: Int,
+            maxBytes: Long = Long.MAX_VALUE,
+        ) = invoke(
+            "prune",
+            arrayOf(
+                java.util.concurrent.ConcurrentHashMap::class.java,
+                Int::class.javaPrimitiveType!!,
+                Long::class.javaPrimitiveType!!,
+            ),
+            cache,
+            max,
+            maxBytes,
+        )
 
         fun requestWithMode(page: Int, mode: Int, rank: Int = 0, category: Int = 0): Request {
             val filters = invoke("getFilterList", emptyArray()) as FilterList
@@ -655,7 +691,76 @@ object Regression {
             require(seen == listOf("img-a.example", "img-b.example")) { "seen=$seen" }
         }
 
-        println("RESULT passed=$passed failed=$failed total=38")
+        // ---- HTML cache policy ----------------------------------------------------
+
+        check("detail and chapter pages get the long cache") {
+            val h = Harness()
+            val pages = listOf(
+                "https://www.laimanhua88.com/kanmanhua/11140/",
+                "https://www.laimanhua88.com/kanmanhua/11140/66194601.html",
+                "https://www.laimanhua88.com/kanmanhua/zaixian_hit.html",
+                "https://www.laimanhua88.com/kanmanhua/zaixian_recent.html",
+            )
+            for (url in pages) {
+                require(!h.isListPage(url)) { "unexpected list page: $url" }
+            }
+        }
+        check("search and category pages get the short cache") {
+            val h = Harness()
+            val pages = listOf(
+                "https://www.laimanhua88.com/statics/search.aspx?key=one",
+                "https://www.laimanhua88.com/statics/search.aspx",
+                "https://www.laimanhua88.com/kanmanhua/rexue/1.html",
+                "https://www.laimanhua88.com/kanmanhua/rexue/27.html",
+                "https://www.laimanhua88.com/kanmanhua/zaixian_rhmh/3.html",
+                "https://www.laimanhua88.com/kanmanhua/lianai/2.html",
+            )
+            for (url in pages) {
+                require(h.isListPage(url)) { "expected list page: $url" }
+            }
+        }
+        check("chapter url is not mistaken for a category page") {
+            val h = Harness()
+            // 章节页末段是站点内部大 ID；分类分页是小数字，两者不能混为一谈。
+            require(!h.isListPage("https://www.laimanhua88.com/kanmanhua/11105/1806104891.html"))
+            require(!h.isListPage("https://www.laimanhua88.com/kanmanhua/11140/2014086.html"))
+        }
+        check("prune evicts the oldest entries") {
+            val h = Harness()
+            val cache = java.util.concurrent.ConcurrentHashMap<String, Pair<Long, String>>()
+            val now = System.currentTimeMillis()
+            for (i in 1..5) cache["k$i"] = (now + i) to "page-$i"
+            h.prune(cache, max = 3)
+            require(cache.size == 3) { "size=${cache.size}" }
+            require(cache.keys.sorted() == listOf("k3", "k4", "k5")) { "keys=${cache.keys.sorted()}" }
+        }
+        check("prune keeps the cache when it is within bounds") {
+            val h = Harness()
+            val cache = java.util.concurrent.ConcurrentHashMap<String, Pair<Long, String>>()
+            cache["a"] = System.currentTimeMillis() to "small"
+            h.prune(cache, max = 20)
+            require(cache.size == 1) { "size=${cache.size}" }
+        }
+        check("prune also enforces the byte limit") {
+            val h = Harness()
+            val cache = java.util.concurrent.ConcurrentHashMap<String, Pair<Long, String>>()
+            val now = System.currentTimeMillis()
+            // 每条约 2000 字符 ≈ 4000 字节；上限 9000 字节只能留下 2 条。
+            for (i in 1..5) cache["k$i"] = (now + i) to "x".repeat(2000)
+            h.prune(cache, max = 20, maxBytes = 9000L)
+            require(cache.size == 2) { "size=${cache.size}" }
+            require(cache.keys.sorted() == listOf("k4", "k5")) { "keys=${cache.keys.sorted()}" }
+        }
+        check("locks are reclaimed so the map cannot grow forever") {
+            val h = Harness()
+            // 模拟大量不同 URL 访问后留下的锁（缓存早已清空，锁仍在）。
+            for (i in 1..200) h.locks()["https://example.invalid/page-$i"] = Any()
+            h.pruneLocks("https://example.invalid/page-1")
+            val size = h.locks().size
+            require(size <= (20 + 8) * 2) { "locks=$size" }
+        }
+
+        println("RESULT passed=$passed failed=$failed total=45")
         if (failed > 0) kotlin.system.exitProcess(1)
     }
 }

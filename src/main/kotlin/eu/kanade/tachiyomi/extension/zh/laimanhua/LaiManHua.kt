@@ -19,6 +19,7 @@ import okhttp3.ConnectionPool
 import okhttp3.Dispatcher
 import okhttp3.Dns
 import okhttp3.Headers
+import okhttp3.HttpUrl
 import okhttp3.Interceptor
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -810,9 +811,24 @@ class LaiManHua : HttpSource() {
         // 分类分页末段是个位/十位小数字。>=100 可干净区分两者。
         private const val CHAPTER_ID_MIN = 100L
 
-        // 详情/章节同一 URL 的单飞缓存：只覆盖打开漫画这一轮
-        private const val HTML_CACHE_TTL_MS = 30_000L
-        private const val HTML_CACHE_MAX = 4
+        // 站点详情页响应头 Cache-Control: private, max-age=14400，即 4 小时内可直接复用。
+        // 详情页未压缩约 250KB、章节页 3KB；条目数之外再加一道字节上限兜底内存。
+        private const val HTML_CACHE_TTL_MS = 4 * 60 * 60 * 1000L
+        private const val HTML_CACHE_MAX = 20
+        private const val HTML_CACHE_MAX_BYTES = 16L * 1024 * 1024
+        // 搜索/分类是列表页：搜索页只声明 Cache-Control: private（无 max-age），
+        // 分类页虽有 max-age=14400，但列表逐页翻动，缓存 4 小时会让人看不到新上架作品。
+        // 短缓存只用来抵消连续翻页时的重复回源。
+        private const val LIST_CACHE_TTL_MS = 60_000L
+        private const val LIST_CACHE_MAX = 8
+        private const val LIST_CACHE_MAX_BYTES = 4L * 1024 * 1024
+
+        // 分类分页形如 /kanmanhua/{分类拼音或 zaixian_*}/(数字).html。
+        // 章节页末段是站点内部大 ID（亿级），与这里的小页码不会混淆，但仍按分类名精确匹配。
+        private val CATEGORY_PAGE_RE = Regex(
+            "/kanmanhua/(?:rexue|gedou|kehuan|jingji|gaoxiao|tuili|kongbu|danmei|shaonv" +
+                "|lianai|shenghuo|qita|zhanzheng|zaixian_[a-z]+)/(\\d+)\\.html",
+        )
 
         // 图片主机探测结果缓存：10 分钟内不重复 HEAD
         private const val IMAGE_HOST_TTL_MS = 10 * 60 * 1000L
@@ -856,21 +872,37 @@ class LaiManHua : HttpSource() {
 
     /**
      * 单飞：详情与章节列表在 Mihon 里是并发请求同一个 URL，合并成一次下载。
-     * 30s 短缓存只覆盖「打开漫画」这一轮，避免长期持有过期章节。
+     *
+     * 缓存分两档：
+     * - 详情/章节/榜单页站点声明 `Cache-Control: private, max-age=14400` → 缓存 4 小时；
+     * - 搜索/分类分页虽是列表页（分类页也声明了 max-age=14400），但逐页翻动，
+     *   长缓存会让人看不到新上架作品 → 只做 60 秒短缓存，仅用来抵消连续翻页的重复回源。
      */
     private val htmlLocks = ConcurrentHashMap<String, Any>()
     private val htmlCache = ConcurrentHashMap<String, Pair<Long, String>>()
+    private val listCache = ConcurrentHashMap<String, Pair<Long, String>>()
+
+    /** 列表页判定：搜索结果与分类分页都会逐页翻动，不适合长缓存。 */
+    private fun isListPage(url: HttpUrl): Boolean =
+        url.encodedPath == "/statics/search.aspx" || CATEGORY_PAGE_RE.matches(url.encodedPath)
 
     private fun fetchHtml(url: String): String {
+        val parsed = url.toHttpUrl()
+        val listPage = isListPage(parsed)
         val key = url.trimEnd('/')
+        val cache = if (listPage) listCache else htmlCache
+        val ttl = if (listPage) LIST_CACHE_TTL_MS else HTML_CACHE_TTL_MS
+        val max = if (listPage) LIST_CACHE_MAX else HTML_CACHE_MAX
+        val maxBytes = if (listPage) LIST_CACHE_MAX_BYTES else HTML_CACHE_MAX_BYTES
+
         val existing = htmlLocks[key]
         val lock = existing ?: run {
             val newLock = Any()
             htmlLocks.putIfAbsent(key, newLock) ?: newLock
         }
         synchronized(lock) {
-            val cached = htmlCache[key]
-            if (cached != null && System.currentTimeMillis() - cached.first < HTML_CACHE_TTL_MS) {
+            val cached = cache[key]
+            if (cached != null && System.currentTimeMillis() - cached.first < ttl) {
                 return cached.second
             }
             val html = try {
@@ -878,11 +910,46 @@ class LaiManHua : HttpSource() {
             } catch (e: SocketTimeoutException) {
                 throw Exception("请求超时：请切换 Wi-Fi/移动数据后重试（$url）", e)
             }
-            htmlCache[key] = System.currentTimeMillis() to html
-            if (htmlCache.size > HTML_CACHE_MAX) {
-                htmlCache.keys.firstOrNull { it != key }?.let { htmlCache.remove(it) }
-            }
+            cache[key] = System.currentTimeMillis() to html
+            prune(cache, max, maxBytes)
+            pruneLocks(key)
             return html
+        }
+    }
+
+    /**
+     * 锁对象只用于合并同一 URL 的并发请求，缓存命中后就不再需要。
+     * 每访问一个新 URL 都会新建锁，不回收就会随浏览历史无限增长（旧版即有此泄漏）。
+     * 只清理「已经不在缓存里」的锁：被其它线程持有并正在下载的 URL 仍留在缓存之外，
+     * 误删最多让两个请求各自下载一次，不会破坏正确性。
+     */
+    private fun pruneLocks(currentKey: String) {
+        if (htmlLocks.size <= (HTML_CACHE_MAX + LIST_CACHE_MAX) * 2) return
+        htmlLocks.keys
+            .filter { it != currentKey && !htmlCache.containsKey(it) && !listCache.containsKey(it) }
+            .forEach { htmlLocks.remove(it) }
+    }
+
+    /**
+     * 超量时按写入时间从旧到新淘汰，让常用详情页留在缓存里。
+     * 同时兜住内存：详情页未压缩可达 250KB，条目数没超时也可能吃光内存。
+     * 字节数按 Java String 每字符 2 字节估算。
+     */
+    private fun prune(
+        cache: ConcurrentHashMap<String, Pair<Long, String>>,
+        max: Int,
+        maxBytes: Long,
+    ) {
+        val bytes = cache.values.sumOf { it.second.length.toLong() * 2 }
+        if (cache.size <= max && bytes <= maxBytes) return
+        val ordered = cache.entries.sortedBy { it.value.first }
+        var size = cache.size
+        var total = bytes
+        for (entry in ordered) {
+            if (size <= max && total <= maxBytes) break
+            cache.remove(entry.key)
+            size--
+            total -= entry.value.second.length.toLong() * 2
         }
     }
 

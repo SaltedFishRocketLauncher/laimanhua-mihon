@@ -1,5 +1,14 @@
 # 变更记录
 
+## 1.4.76
+
+- 详情页、章节页、榜单页、最新页按站点声明的 `Cache-Control: private, max-age=14400` 缓存 4 小时，重复打开同一作品不再重新下载整页（实测详情页未压缩 250KB、Brotli 压缩后 33KB，TTFB 0.5~1.2s）。
+- 搜索页与分类分页仍用 60 秒短缓存：搜索页只声明 `Cache-Control: private`（无 max-age），分类页虽声明了 `max-age=14400`，但它是逐页翻动的作品列表，缓存 4 小时会让人看不到新上架的作品；短缓存只用来抵消连续翻页时的重复回源。
+- 缓存按写入时间淘汰，同时限制条目数与总字节，避免详情页大页面吃光内存。
+- 修复单飞锁对象随访问 URL 无限增长的内存泄漏（每打开一个新页面就留一个锁对象，从不回收）。
+- 修复 `tools/regression/run.ps1` 编译器 classpath 缺 `annotations-13.0.jar` 导致 Kotlin 后端在 IR lowering 阶段崩溃（`NoClassDefFoundError: org/jetbrains/annotations/NotNull`）。
+- 回归扩到 45 项：新增列表页判定、章节页不误判、按条目与按字节淘汰、锁回收五组用例。
+
 ## 1.4.75
 
 - 修复新版站点搜索 HTTP 404：旧字母页 `/kanmanhua/{字母}.html` 已失效，改用实测可用的 `/statics/search.aspx?key=…&page=…`。

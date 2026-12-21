@@ -46,6 +46,8 @@ $compilerSupport = @{
     "kotlin-stdlib-$KotlinVersion.jar"  = "https://repo1.maven.org/maven2/org/jetbrains/kotlin/kotlin-stdlib/$KotlinVersion/kotlin-stdlib-$KotlinVersion.jar"
     "kotlin-reflect-$KotlinVersion.jar" = "https://repo1.maven.org/maven2/org/jetbrains/kotlin/kotlin-reflect/$KotlinVersion/kotlin-reflect-$KotlinVersion.jar"
     'trove4j-1.0.20200330.jar'          = 'https://repo1.maven.org/maven2/org/jetbrains/intellij/deps/trove4j/1.0.20200330/trove4j-1.0.20200330.jar'
+    # 代码生成阶段会写入 org.jetbrains.annotations.NotNull，缺它编译器直接崩在 IR lowering。
+    'annotations-13.0.jar'              = 'https://repo1.maven.org/maven2/org/jetbrains/annotations/13.0/annotations-13.0.jar'
 }
 foreach ($name in $compilerSupport.Keys) {
     $dest = Join-Path $Libs $name
