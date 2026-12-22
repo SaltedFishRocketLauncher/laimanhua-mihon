@@ -72,10 +72,17 @@ class LaiManHua : HttpSource() {
 
     /**
      * 新模板的部分图床（mhpic7ffr / mhpicwwx）只接受章节页 Referer；
-     * 用站点根 Referer 会返回 415。pageListParse 时更新为当前章节 URL。
+     * 用站点根 Referer 会返回 415。
+     *
+     * 批量下载时多章的 pageListParse 会并发执行，用单个可变字段会被后一章覆盖，
+     * 导致前一章的图片全部 415。故按图片路径精确记录它属于哪一章：
+     * 同一章的图片路径天然唯一（含章节子目录），查表即可拿到正确 Referer。
      */
+    private val imageReferers = ConcurrentHashMap<String, String>()
+
+    /** 查不到路径归属时的回退：单章阅读时它就等于当前章节。 */
     @Volatile
-    private var chapterReferer: String = siteReferer
+    private var lastChapterUrl: String = siteReferer
 
     /**
      * 国内部分移动网络到 Cloudflare 的 IPv6 路由不通。OkHttp 默认按 DNS 顺序尝试，
@@ -100,7 +107,7 @@ class LaiManHua : HttpSource() {
                 siteHost,
                 siteReferer,
                 IMAGE_HOSTS.map { it.toHttpUrl().host }.toSet(),
-            ) { chapterReferer },
+            ) { path -> imageRefererFor(path) },
         )
         .addInterceptor(RetryInterceptor(siteHost))
         // 图片主机失败切换：某台 CDN 缺图/限流时自动换下一台，成功后记住可用主机。
@@ -310,13 +317,25 @@ class LaiManHua : HttpSource() {
     /** 从 .info 块按 <em> 标签文本提取对应值（如「加入时间」） */
     private fun extractInfoValue(document: Document, label: String): String {
         val info = document.selectFirst("div.info") ?: return ""
-        for (p in info.select("p")) {
-            val em = p.selectFirst("em") ?: continue
-            if (em.text().contains(label)) {
+        // 站点把冒号写进 <em>：<em>原著作者：</em>，故先剥掉尾部的冒号再比。
+        // 两轮：先精确匹配，避免「作者」抢先命中「原著作者」；
+        // 精确无果再退回包含匹配，兼容站点给标签加其它前后缀。
+        for (exact in listOf(true, false)) {
+            for (p in info.select("p")) {
+                val em = p.selectFirst("em") ?: continue
+                val text = em.text().trim().trimEnd('：', ':', ' ', '\u3000')
+                val hit = if (exact) text == label else text.contains(label)
+                if (!hit) continue
                 // 去掉 em 标签本身，剩下的文本即为值
                 val clone = p.clone()
                 clone.select("em").remove()
-                return clone.text().trim()
+                // 冒号位置不固定：站点既写 <em>原著作者：</em>，也写 <em>作者</em>：，
+                // 两种都要剥干净，否则值会带上开头的「：」。
+                val value = clone.text()
+                    .trim()
+                    .trimStart('：', ':', ' ', '\u3000')
+                    .trimEnd('：', ':', ' ', '\u3000')
+                if (value.isNotEmpty()) return value
             }
         }
         return ""
@@ -329,7 +348,7 @@ class LaiManHua : HttpSource() {
 
     /**
      * Mihon 的 getMangaUpdate 会并发拉取详情与章节列表，而两者是同一个 URL。
-     * fetchHtml 按 URL 做单飞 + 30s 短缓存，两个并发调用只下载一次，避免 2 倍流量互抢。
+     * fetchHtml 按 URL 做单飞 + 30s 缓存，两个并发调用只下载一次，避免 2 倍流量互抢。
      */
     override fun fetchChapterList(manga: SManga): Observable<List<SChapter>> = Observable.fromCallable {
         val url = baseUrl + manga.url
@@ -400,8 +419,6 @@ class LaiManHua : HttpSource() {
 
     override fun pageListParse(response: Response): List<Page> {
         val chapterUrl = response.request.url.toString()
-        // 图片加载由 Coil 另发请求；用当前章节 URL 作为图床 Referer。
-        chapterReferer = chapterUrl
         val document = parseBody(response)
         val payload = extractPicTree(document, chapterUrl)
 
@@ -423,6 +440,9 @@ class LaiManHua : HttpSource() {
         val paths = raw.split("\$qingtiandy\$").filter { it.isNotBlank() }
         if (paths.isEmpty()) throw SiteChangedException("picTree 切分后为空", chapterUrl)
 
+        // 图片加载由 Coil 另发请求。按图片路径登记本章 Referer，批量下载并发时不串章。
+        rememberReferers(paths, chapterUrl)
+
         val host = resolveImageHost(chapterUrl, paths.first())
 
         return paths.mapIndexed { index, path ->
@@ -432,18 +452,48 @@ class LaiManHua : HttpSource() {
 
     override fun imageUrlParse(response: Response): String = ""
 
+    /**
+     * 登记「图片路径 → 所属章节页」。
+     *
+     * 整段路径都是键：章节图路径形如 /mh160tuku/{作品}/{章节}/{页码}.jpg，
+     * 含章节子目录，不会跨章重名。条目上限按 60 章 × 40 页估，够一批批量下载用；
+     * 超了直接清空重来——它只是 Referer 的加速表，清空只会让下一次回退到 lastChapterUrl。
+     */
+    private fun rememberReferers(paths: List<String>, chapterUrl: String) {
+        lastChapterUrl = chapterUrl
+        if (imageReferers.size + paths.size > MAX_REFERER_ENTRIES) {
+            imageReferers.clear()
+        }
+        for (p in paths) imageReferers[p] = chapterUrl
+    }
+
+    /**
+     * 图片路径对应的 Referer：优先按路径精确命中，
+     * 查不到（如图片由站点换过目录）再回退到最近打开的章节。
+     */
+    private fun imageRefererFor(path: String): String =
+        imageReferers[path] ?: lastChapterUrl.ifBlank { siteReferer }
+
+    /**
+     * 探测哪台图床有图。
+     *
+     * 用 GET 而不是 HEAD：部分 CDN 对 HEAD 返回 405/403，会把可用主机判成不可用。
+     * 响应体不读，拿到状态码即关闭，开销与 HEAD 相同。
+     */
     private fun resolveImageHost(chapterUrl: String, firstPath: String): String {
-        // 探测一次即可：同一会话内主机不会频繁切换，避免每开一章都做 1-3 次 HEAD
+        // 已有可用主机就直接用，不发任何探测请求——绝大多数章节走到这里就返回了。
         val cached = cachedImageHost
         if (cached != null && System.currentTimeMillis() - cachedImageHostAt < IMAGE_HOST_TTL_MS) {
             return cached
         }
 
-        for (host in IMAGE_HOSTS) {
+        // 上一次成功的主机排最前，避免站点某台 CDN 长期失效时每章都先撞一次失败。
+        val ordered = IMAGE_HOSTS.sortedBy { if (it == cached) 0 else 1 }
+        for (host in ordered) {
             try {
                 val req = Request.Builder()
                     .url(host + firstPath)
-                    .head()
+                    .get()
                     .header("Referer", chapterUrl)
                     .header("User-Agent", ua)
                     .build()
@@ -458,7 +508,9 @@ class LaiManHua : HttpSource() {
                 // next host
             }
         }
-        return IMAGE_HOSTS.first()
+        // 全部探测失败也照常返回首选主机：ImageHostFallbackInterceptor 会在真正
+        // 加载图片时逐台切换，没必要在这里让整个章节打不开。
+        return ordered.first()
     }
 
     private fun extractPicTree(document: Document, chapterUrl: String): String {
@@ -624,7 +676,9 @@ class LaiManHua : HttpSource() {
             // 新搜索页的分页在 div.NewPages；只认确实指向下一页的链接。
             val hasNext = mangas.isNotEmpty() && document.select("div.NewPages a[href]").any { a ->
                 a.text().trim() == "下一页" &&
-                    Regex("(?:[?&])page=(\\d+)(?:&|$)").find(a.attr("href"))
+                    // 用原始字符串：`$` 在普通 Kotlin 字符串里是模板前缀，
+                    // 靠编译器对「$ 后不是标识符」的容错才碰巧正确，太脆。
+                    PAGE_PARAM_RE.find(a.attr("href"))
                         ?.groupValues?.get(1)?.toIntOrNull() == currentPage + 1
             }
             return MangasPage(mangas, hasNext)
@@ -689,7 +743,15 @@ class LaiManHua : HttpSource() {
         if (blocks.isEmpty()) {
             throw SiteChangedException("未找到榜单容器 div.allTop", url)
         }
-        val block = blocks[index.coerceIn(0, blocks.size - 1)]
+        // 不能静默兜底到最后一组：用户选了「日排行」却拿到「欧美漫画排行」，
+        // 界面上毫无提示，比直接报错更难排查。榜单数少于下拉项即视为站点改版。
+        if (index >= blocks.size) {
+            throw SiteChangedException(
+                "榜单数量不足：下拉第 ${index + 1} 项，页面只有 ${blocks.size} 组",
+                url,
+            )
+        }
+        val block = blocks[index]
         return block.select("li a.vtip").map { a ->
             val manga = SManga.create()
             manga.url = stripDomain(a.attr("href"))
@@ -811,14 +873,26 @@ class LaiManHua : HttpSource() {
         // 分类分页末段是个位/十位小数字。>=100 可干净区分两者。
         private const val CHAPTER_ID_MIN = 100L
 
-        // 站点详情页响应头 Cache-Control: private, max-age=14400，即 4 小时内可直接复用。
+        /** 章节页路径：末段是站点内部章节 ID，与分类分页的小页码区分开。 */
+        private val CHAPTER_PAGE_RE = Regex("/kanmanhua/[\\w\\-]+/(\\d+)\\.html")
+
+        /** 搜索页分页链接里的页码：`?key=x&page=2` 或 `&page=2&` 都要认。 */
+        private val PAGE_PARAM_RE = Regex("""(?:[?&])page=(\d+)(?:&|$)""")
+
+        // 详情页 30 秒：只够合并 Mihon「并发拉详情+章节」那一下，保证下拉刷新永远拿新数据。
+        private const val DETAIL_CACHE_TTL_MS = 30_000L
+
+        // 章节页 4 小时：图片清单在发布后固定，与站点 Cache-Control: max-age=14400 一致。
         // 详情页未压缩约 250KB、章节页 3KB；条目数之外再加一道字节上限兜底内存。
-        private const val HTML_CACHE_TTL_MS = 4 * 60 * 60 * 1000L
+        private const val CHAPTER_CACHE_TTL_MS = 4 * 60 * 60 * 1000L
         private const val HTML_CACHE_MAX = 20
         private const val HTML_CACHE_MAX_BYTES = 16L * 1024 * 1024
 
-        // 图片主机探测结果缓存：10 分钟内不重复 HEAD
+        // 图片主机探测结果缓存：10 分钟内不重复探测
         private const val IMAGE_HOST_TTL_MS = 10 * 60 * 1000L
+
+        // 「图片路径 → 章节页」映射上限，约合 60 章 × 40 页，够一批批量下载用。
+        private const val MAX_REFERER_ENTRIES = 2400
 
         private val MODE_NAMES = arrayOf("漫画排行", "漫画分类")
 
@@ -858,17 +932,32 @@ class LaiManHua : HttpSource() {
     private var cachedImageHostAt: Long = 0L
 
     /**
-     * 单飞 + 缓存：详情与章节列表在 Mihon 里是并发请求同一个 URL，合并成一次下载。
+     * 单飞 + 分档缓存。只有详情页与章节页走这里（搜索/榜单/最新由各自的 *Parse
+     * 直接读 response），所以缓存只需覆盖这两类 URL。
      *
-     * 只有这两个流程走 fetchHtml（搜索/榜单/最新由各自的 *Parse 直接读 response），
-     * 所以缓存只需覆盖详情与章节页：站点声明 `Cache-Control: private, max-age=14400`，
-     * 缓存 4 小时与之一致。列表页不缓存——它们本来就是一次性读取，不会重复请求同一 URL。
+     * 两档 TTL 的依据是「页面内容会不会变」，不是站点声明的 max-age：
+     *
+     * - **详情页**（`/kanmanhua/{id}/`）：它的章节列表会随站点更新而变，而 Mihon 的
+     *   下拉刷新走的正是 `fetchMangaDetails` / `fetchChapterList`，两者命中同一 URL。
+     *   给长缓存会让「刷新」变成读旧数据——新更的章节不出现，用户会以为没更新。
+     *   故只缓存 30 秒：刚好盖住 Mihon 并发拉详情+章节那一下，刷新永远拿得到新内容。
+     * - **章节页**（`/kanmanhua/{id}/{章节ID}.html`）：图片清单在章节发布后就固定了，
+     *   重看同一章不必再下载，按站点声明的 max-age=14400 缓存 4 小时。
      */
     private val htmlLocks = ConcurrentHashMap<String, Any>()
     private val htmlCache = ConcurrentHashMap<String, Pair<Long, String>>()
 
+    private fun htmlTtl(url: String): Long {
+        val path = runCatching { url.toHttpUrl().encodedPath }.getOrNull()
+            ?: return DETAIL_CACHE_TTL_MS
+        val m = CHAPTER_PAGE_RE.find(path) ?: return DETAIL_CACHE_TTL_MS
+        val id = m.groupValues[1].toLongOrNull() ?: return DETAIL_CACHE_TTL_MS
+        return if (id >= CHAPTER_ID_MIN) CHAPTER_CACHE_TTL_MS else DETAIL_CACHE_TTL_MS
+    }
+
     private fun fetchHtml(url: String): String {
         val key = url.trimEnd('/')
+        val ttl = htmlTtl(key)
         val existing = htmlLocks[key]
         val lock = existing ?: run {
             val newLock = Any()
@@ -876,7 +965,7 @@ class LaiManHua : HttpSource() {
         }
         synchronized(lock) {
             val cached = htmlCache[key]
-            if (cached != null && System.currentTimeMillis() - cached.first < HTML_CACHE_TTL_MS) {
+            if (cached != null && System.currentTimeMillis() - cached.first < ttl) {
                 return cached.second
             }
             val html = try {
@@ -1143,7 +1232,8 @@ class LaiManHua : HttpSource() {
         private val siteHost: String,
         private val siteReferer: String,
         private val imageHosts: Set<String>,
-        private val chapterReferer: () -> String,
+        /** 按图片路径取所属章节页：批量下载并发时不串章。 */
+        private val refererFor: (String) -> String,
     ) : Interceptor {
         override fun intercept(chain: Interceptor.Chain): Response {
             val req = chain.request()
@@ -1151,7 +1241,7 @@ class LaiManHua : HttpSource() {
                 return chain.proceed(req)
             }
             val referer = if (req.url.host in imageHosts) {
-                chapterReferer().ifBlank { siteReferer }
+                refererFor(req.url.encodedPath).ifBlank { siteReferer }
             } else {
                 siteReferer
             }

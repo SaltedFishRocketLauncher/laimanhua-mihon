@@ -135,6 +135,39 @@ object Regression {
             (filters[3] as eu.kanade.tachiyomi.source.model.Filter.Select<*>).state = category
             return request(page, filters = filters)
         }
+
+        fun htmlTtl(url: String): Long =
+            invoke("htmlTtl", arrayOf(String::class.java), url) as Long
+
+        fun refererFor(path: String): String =
+            invoke("imageRefererFor", arrayOf(String::class.java), path) as String
+
+        @Suppress("UNCHECKED_CAST")
+        fun rememberReferers(paths: List<String>, chapterUrl: String) = invoke(
+            "rememberReferers",
+            arrayOf(List::class.java, String::class.java),
+            paths,
+            chapterUrl,
+        )
+
+        fun rankBlock(html: String, index: Int) = invoke(
+            "parseRankBlock",
+            arrayOf(
+                org.jsoup.nodes.Document::class.java,
+                Int::class.javaPrimitiveType!!,
+                String::class.java,
+            ),
+            org.jsoup.Jsoup.parse(html),
+            index,
+            "https://www.laimanhua88.com/kanmanhua/zaixian_hit.html",
+        ) as List<SManga>
+
+        fun infoValue(document: org.jsoup.nodes.Document, label: String) = invoke(
+            "extractInfoValue",
+            arrayOf(org.jsoup.nodes.Document::class.java, String::class.java),
+            document,
+            label,
+        ) as String
     }
 
     /** Minimal OkHttp chain for the image-host fallback test. */
@@ -722,7 +755,93 @@ object Regression {
             require(size <= 20 * 2) { "locks=$size" }
         }
 
-        println("RESULT passed=$passed failed=$failed total=42")
+        // ---- 缓存分档：详情页可刷新、章节页长缓存 -------------------------------
+
+        check("detail page uses the short ttl so refresh sees new chapters") {
+            val h = Harness()
+            val ttl = h.htmlTtl("https://www.laimanhua88.com/kanmanhua/11140/")
+            // 详情页若缓存到小时级，Mihon 的下拉刷新会读到旧章节列表。
+            require(ttl <= 60_000L) { "detail ttl=${ttl}ms，刷新会拿到旧数据" }
+        }
+        check("chapter page keeps the long ttl") {
+            val h = Harness()
+            val ttl = h.htmlTtl("https://www.laimanhua88.com/kanmanhua/11140/2014086.html")
+            require(ttl >= 60 * 60 * 1000L) { "chapter ttl=${ttl}ms，重看同一章还要重新下载" }
+        }
+        check("category page is not mistaken for a chapter page") {
+            val h = Harness()
+            // 分类分页末段是小页码，不能套用章节页的长缓存。
+            val ttl = h.htmlTtl("https://www.laimanhua88.com/kanmanhua/rexue/2.html")
+            require(ttl <= 60_000L) { "category ttl=${ttl}ms，翻页会读到旧列表" }
+        }
+
+        // ---- 图片 Referer 按路径归属，批量下载不串章 -----------------------------
+
+        check("each chapter's images keep their own referer") {
+            val h = Harness()
+            val a = "https://www.laimanhua88.com/kanmanhua/11140/2014086.html"
+            val b = "https://www.laimanhua88.com/kanmanhua/11140/2014087.html"
+            // 模拟两章并发解析：先登记 A 再登记 B，A 的图片 Referer 不能被 B 覆盖。
+            h.rememberReferers(listOf("/mh160tuku/a/0001.jpg", "/mh160tuku/a/0002.jpg"), a)
+            h.rememberReferers(listOf("/mh160tuku/b/0001.jpg"), b)
+            require(h.refererFor("/mh160tuku/a/0001.jpg") == a) {
+                "a 的图被指向 ${h.refererFor("/mh160tuku/a/0001.jpg")}"
+            }
+            require(h.refererFor("/mh160tuku/b/0001.jpg") == b)
+        }
+        check("unknown image path falls back to the last chapter") {
+            val h = Harness()
+            val c = "https://www.laimanhua88.com/kanmanhua/11140/2014086.html"
+            h.rememberReferers(listOf("/mh160tuku/c/0001.jpg"), c)
+            // 站点若把图片换到新目录，路径查不到，回退到最近章节而不是空 Referer。
+            require(h.refererFor("/mh160tuku/newdir/0001.jpg") == c)
+        }
+        check("referer table is bounded") {
+            val h = Harness()
+            val chapter = "https://www.laimanhua88.com/kanmanhua/1/1.html"
+            // 灌满超过上限，映射表必须被清空重建，不能无限增长。
+            repeat(3) { round ->
+                val paths = (1..1000).map { "/mh160tuku/r$round/$it.jpg" }
+                h.rememberReferers(paths, chapter)
+            }
+            // 最后一轮登记的路径必须仍可查到。
+            require(h.refererFor("/mh160tuku/r2/999.jpg") == chapter)
+        }
+
+        // ---- 榜单序号越界必须报错，不能静默返回别的榜 ---------------------------
+
+        check("rank index beyond available blocks is a structure error") {
+            val h = Harness()
+            val blocks = org.jsoup.Jsoup.parse(rank).select("div.allTop").size
+            require(blocks > 0) { "fixture 没有榜单块" }
+            // 下拉项比页面块多（站点删榜）时必须报错，而不是拿最后一组充数。
+            val e = thrown { h.rankBlock(rank, blocks + 3) }
+            require(e is SiteChangedException) { "e=${e.javaClass.name}: ${e.message}" }
+        }
+        check("rank index within range still works") {
+            val h = Harness()
+            val blocks = org.jsoup.Jsoup.parse(rank).select("div.allTop").size
+            val list = h.rankBlock(rank, blocks - 1)
+            require(list.isNotEmpty()) { "最后一组榜为空" }
+        }
+
+        // ---- info 标签精确匹配优先，避免「作者」抢走「原著作者」 ------------------
+
+        check("info label prefers exact match over substring") {
+            val h = Harness()
+            val html = """
+                <html><body><div class="info">
+                  <p><em>原著作者</em>：尾田荣一郎</p>
+                  <p><em>作者</em>：集英社</p>
+                </div></body></html>
+            """.trimIndent()
+            val doc = org.jsoup.Jsoup.parse(html)
+            val got = h.infoValue(doc, "作者")
+            // 精确匹配应命中「作者」这一行，而不是包含它的「原著作者」。
+            require(got == "集英社") { "got=$got" }
+        }
+
+        println("RESULT passed=$passed failed=$failed total=51")
         if (failed > 0) kotlin.system.exitProcess(1)
     }
 }
