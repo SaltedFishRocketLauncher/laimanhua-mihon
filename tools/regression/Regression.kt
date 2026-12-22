@@ -100,6 +100,14 @@ object Regression {
         fun readHtml(response: Response) =
             invoke("readHtml", arrayOf(Response::class.java), response) as String
 
+        fun decodeBody(bytes: ByteArray, response: Response) =
+            invoke(
+                "decodeBody",
+                arrayOf(ByteArray::class.java, Response::class.java),
+                bytes,
+                response,
+            ) as String
+
         @Suppress("UNCHECKED_CAST")
         fun locks(): java.util.concurrent.ConcurrentHashMap<String, Any> =
             LaiManHua::class.java.getDeclaredField("htmlLocks")
@@ -469,6 +477,15 @@ object Regression {
             }
             require(e is CloudflareChallengeException) { "e=${e.javaClass.name}: ${e.message}" }
         }
+        check("error page body is decoded as utf-8") {
+            val h = Harness()
+            val req = Request.Builder().url("https://www.laimanhua88.com/kanmanhua/x/").build()
+            val text = "<html><body>\u670d\u52a1\u5668\u7e41\u5fd9\uff0c\u8bf7\u7a0d\u540e\u91cd\u8bd5</body></html>"
+            val bytes = text.toByteArray(Charsets.UTF_8)
+            // \u9519\u8bef\u9875\u5e26\u4e0d\u5e26 charset\uff0c\u6309\u9ed8\u8ba4 GB18030 \u89e3\u4f1a\u628a\u4e2d\u6587\u5168\u89e3\u6210\u4e71\u7801
+            val got = h.decodeBody(bytes, response(req, "", code = 503))
+            require(got == text) { "decoded=${got.take(40)}" }
+        }
         check("empty category page is a structure error") {
             val h = Harness()
             val r = h.requestWithMode(1, 1)
@@ -642,6 +659,23 @@ object Regression {
                 "error=$error attempts=$attempts"
             }
         }
+        check("image 5xx is not retried at the page layer") {
+            val cls = Class.forName(
+                "eu.kanade.tachiyomi.extension.zh.laimanhua.LaiManHua\$RetryInterceptor",
+            )
+            val ctor = cls.declaredConstructors.first { it.parameterCount == 1 }
+            ctor.isAccessible = true
+            val interceptor = ctor.newInstance("www.laimanhua88.com") as Interceptor
+            val req = Request.Builder().url("https://mhpic5eer.tgmhfc.uk/p/1.jpg").build()
+            var attempts = 0
+            val resp = interceptor.intercept(FakeChain(req) { r ->
+                attempts++
+                response(r, "busy", 503)
+            })
+            // ImageHostFallbackInterceptor \u672c\u6765\u5c31\u4f1a\u6362\u4e3b\u673a\u91cd\u8bd5\uff0c
+            // \u518d\u53e0\u4e00\u5c42\u4f1a\u628a\u5355\u5f20\u56fe\u7247\u653e\u5927\u5230 6 \u6b21\u8bf7\u6c42
+            require(attempts == 1 && resp.code == 503) { "attempts=$attempts code=${resp.code}" }
+        }
         check("client bypasses http proxy by default") {
             val h = Harness()
             require(h.client.proxy === Proxy.NO_PROXY) { "proxy=${h.client.proxy}" }
@@ -805,12 +839,63 @@ object Regression {
             }
             require(h.refererFor("/mh160tuku/b/0001.jpg") == b)
         }
+        check("referer lookup matches real encoded image URLs") {
+            // 真实图片路径含中文（实测 /mh160tuku/d/斗破苍穹_11105/番外05焚决_80058896/0001.jpg）。
+            // 拦截器查表用 req.url.encodedPath（已 percent-encode），
+            // 而登记时用的是 picTree 里的原始路径（未编码）。
+            //
+            // 关键：必须让回退值（lastChapterUrl）与期望值不同，否则查表失败会被
+            // 回退悄悄兜住，用例变成假通过——先登记 A，再登记 B，B 就是回退值。
+            val h = Harness()
+            val chapterA = "https://www.laimanhua88.com/kanmanhua/11140/2014086.html"
+            val chapterB = "https://www.laimanhua88.com/kanmanhua/11140/2014087.html"
+            val rawPath = "/mh160tuku/d/斗破苍穹_11105/番外05焚决_80058896/0001.jpg"
+            h.rememberReferers(listOf(rawPath), chapterA)
+            h.rememberReferers(listOf("/mh160tuku/d/other/0001.jpg"), chapterB)
+
+            val url = ("https://mhpic5eer.tgmhfc.uk" + rawPath).toHttpUrl()
+            val lookupKey = url.encodedPath
+            require(lookupKey != rawPath) { "该路径未发生编码，用例失去意义：$lookupKey" }
+            val got = h.refererFor(lookupKey)
+            require(got == chapterA) { "A 章的图被指向 $got（回退值应是 $chapterB）" }
+        }
         check("unknown image path falls back to the last chapter") {
             val h = Harness()
             val c = "https://www.laimanhua88.com/kanmanhua/11140/2014086.html"
             h.rememberReferers(listOf("/mh160tuku/c/0001.jpg"), c)
             // 站点若把图片换到新目录，路径查不到，回退到最近章节而不是空 Referer。
             require(h.refererFor("/mh160tuku/newdir/0001.jpg") == c)
+        }
+        check("referer lookup accepts the raw unencoded path") {
+            val h = Harness()
+            val c = "https://www.laimanhua88.com/kanmanhua/11140/2014086.html"
+            val rawPath = "/mh160tuku/d/\u6597\u7834\u82cd\u7a79_11105/0001.jpg"
+            h.rememberReferers(listOf(rawPath), c)
+            // 调用方可能直接拿 picTree 里的原始路径来查，不能只认编码后的键
+            require(h.refererFor(rawPath) == c) { "raw path lookup -> ${h.refererFor(rawPath)}" }
+            val encoded = ("https://x.invalid" + rawPath).toHttpUrl().encodedPath
+            require(encoded != rawPath)
+            require(h.refererFor(encoded) == c) { "encoded path lookup -> ${h.refererFor(encoded)}" }
+        }
+        check("referer keeps recent chapters instead of clearing everything") {
+            val h = Harness()
+            // 25 章 x 100 页 = 2500 键，超过 2400 上限且超过 20 章上限。
+            // 旧实现整体 clear() 会让在途下载的章节全部 miss；新实现按章淘汰。
+            for (chapter in 1..25) {
+                val url = "https://www.laimanhua88.com/kanmanhua/1/$chapter.html"
+                h.rememberReferers((1..100).map { "/mh160tuku/c$chapter/$it.jpg" }, url)
+            }
+            val newest = "https://www.laimanhua88.com/kanmanhua/1/25.html"
+            require(h.refererFor("/mh160tuku/c25/100.jpg") == newest) {
+                "\u6700\u8fd1\u7ae0\u8282\u5e94\u4fdd\u7559\uff0c\u5b9e\u9645 " +
+                    h.refererFor("/mh160tuku/c25/100.jpg")
+            }
+            require(h.refererFor("/mh160tuku/c24/1.jpg") ==
+                "https://www.laimanhua88.com/kanmanhua/1/24.html")
+            // 最旧的章节应被淘汰，查表回退到最近章节（而不是返回它自己的 URL）
+            require(h.refererFor("/mh160tuku/c1/1.jpg") == newest) {
+                "\u6700\u65e7\u7ae0\u8282\u5e94\u5df2\u88ab\u6dd8\u6c70"
+            }
         }
         check("referer table is bounded") {
             val h = Harness()

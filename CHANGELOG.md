@@ -1,5 +1,16 @@
 # 变更记录
 
+## 1.4.83
+
+- **修复 Referer 查表永远落空（1.4.79 的修复实际没生效）**：`RefererInterceptor` 查表用的是 `req.url.encodedPath`（已 percent-encode），而 `rememberReferers` 登记的是 picTree 里的原始路径。真实图片路径含中文（如 `/mh160tuku/d/斗破苍穹_11105/番外05焚决_80058896/0001.jpg`），两者永远不相等，于是查表一律 miss、静默回退到 `lastChapterUrl`——批量下载时前一章的图片仍会被后一章的 Referer 覆盖，正是 1.4.79 要修的那个 415。现对每个路径同时登记原始键与编码键，`imageRefererFor` 两个方向都认。
+- **Referer 映射表改为按章淘汰**：原先超 2400 条整体 `clear()`，清空瞬间在途下载的旧章节全部 miss，而 `lastChapterUrl` 已被新章节覆盖，等于把串章 bug 重新引回来。现按章分组记录，超限时淘汰最久未登记的那几章（同时限制 20 章），并只摘「已无任何存活章节持有」的键，避免同一路径被相邻章节重复登记时误删活映射。
+- **图片不再叠加第二层 HTTP 重试**：`ImageHostFallbackInterceptor` 本身就会在 3 台 CDN 间换主机重试，`RetryInterceptor` 再对图片 5xx 退避一次，单张图片最坏 6 个请求，既慢又容易被 CDN 限流。图片失败改由上层 Coil 统一处理，图片一律不做 HTTP 重试。
+- **图片主机缓存改为原子对**：原先 `cachedImageHost` / `cachedImageHostAt` 是两个独立 `@Volatile`，读者可能拿到「新主机+旧时间」而多探一次，或「旧主机+新时间」而在 10 分钟内一直沿用一台已失效的 CDN；`preferredHost()` 还只看主机不看时间，过期后仍优先死主机。现合并为 `AtomicReference<ImageHostChoice>`，TTL 校验放进 `preferredImageHost()`，探测过程加锁串行化，避免并发开章互相覆盖探测结果。
+- **直连链路三处修正**：①`contextResolved` 原先无论反射成功与否都置 true，首次失败后直连能力永久失效、只能重启进程，现改为只有真正拿到 Context 才置位，失败则 60 秒冷却后重试；②直连是独立的 `Call` 对象，Mihon 取消下载取消不到它，现执行前检查取消状态，并给直连 client 设 `callTimeout(30s)` 兜底；③直连 client 由 `baseClient.newBuilder()` 继承来会带上 30 秒心跳，直连池最多 4 个 × 8 条连接全在心跳等于移动网络持续射频唤醒，现显式关闭。
+- **直连 client 淘汰顺序修正**：原先先摘 `clientLastUsed` 再摘 `clients`，两条语句之间若有 `touch()` 会把已淘汰的键写回，留下「有记录、无 client」的僵尸键，下次淘汰选中它时 `clients.remove` 返回 null、容量没降。现先摘 `clients`，且把 `evictAll()` 移到锁外执行（关 socket 可能阻塞 I/O）。
+- **错误页按 UTF-8 解码**：Cloudflare 挑战页、WAF 拒绝页、CDN 5xx 都是 UTF-8 且大多不带 charset 声明，按默认 GB18030 解会把中文全解成乱码、只剩 ASCII 标记能匹配，识别容易漏判。非 2xx 响应现优先尝试 UTF-8。
+- 回归 56 → 60 项：新增原始路径查表、按章淘汰（25 章 × 100 页跨过两个上限，验证最近章节仍在、最旧章节已被淘汰）、图片 5xx 不重试、错误页 UTF-8 解码。新增用例均做过变异验证（把修复回退成旧写法，确认对应用例会失败），确保不是空转。
+
 ## 1.4.82
 
 - **章节兜底正则加分类 slug 排除**：外壳选择器失效时走正则兜底，原先只靠「末段数字 >= 100」区分章节与分类分页（`/kanmanhua/rexue/1.html`）。分类页码一旦上到三位数就会把分类页收成章节。现按 `CATEGORY_SLUGS` 精确排除已知分类 slug，两道闸并存。

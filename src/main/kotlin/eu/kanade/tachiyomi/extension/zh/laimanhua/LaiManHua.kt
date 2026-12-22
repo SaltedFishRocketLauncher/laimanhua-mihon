@@ -81,6 +81,15 @@ class LaiManHua : HttpSource() {
      */
     private val imageReferers = ConcurrentHashMap<String, String>()
 
+    /** 保护下面两个按章索引的结构，只在登记新章节时短暂加锁。 */
+    private val refererLock = Any()
+
+    /** 章节登记顺序，最久未登记的章节在最前，用于按章淘汰。 */
+    private val refererOrder = ArrayDeque<String>()
+
+    /** 章节 -> 本章登记的全部键（原始路径 + 编码路径）。 */
+    private val refererPaths = HashMap<String, List<String>>()
+
     /** 查不到路径归属时的回退：单章阅读时它就等于当前章节。 */
     @Volatile
     private var lastChapterUrl: String = siteReferer
@@ -115,10 +124,9 @@ class LaiManHua : HttpSource() {
         .addInterceptor(
             ImageHostFallbackInterceptor(
                 IMAGE_HOSTS,
-                { cachedImageHost },
+                { preferredImageHost() },
             ) { host ->
-                cachedImageHost = host
-                cachedImageHostAt = System.currentTimeMillis()
+                rememberImageHost(host)
             },
         )
         // 显式超时：源站 TTFB 实测可达 10s，默认 readTimeout 10s 会擦边失败；
@@ -219,6 +227,13 @@ class LaiManHua : HttpSource() {
         val text = bytes.toString(charset)
         if (charset != gb18030 && text.indexOf('\uFFFD') >= 0) {
             return bytes.toString(gb18030)
+        }
+        // 错误页（Cloudflare 挑战页、WAF 拒绝页、CDN 5xx）都是 UTF-8，且大多不带
+        // charset 声明；按默认 GB18030 解会把里面的中文全解成乱码，
+        // 只剩 ASCII 标记能匹配上，识别容易漏判。这类响应优先用 UTF-8 解一次。
+        if (!response.isSuccessful && charset == gb18030) {
+            val utf8 = bytes.toString(Charsets.UTF_8)
+            if (utf8.indexOf('\uFFFD') < 0) return utf8
         }
         return text
     }
@@ -462,18 +477,67 @@ class LaiManHua : HttpSource() {
      */
     private fun rememberReferers(paths: List<String>, chapterUrl: String) {
         lastChapterUrl = chapterUrl
-        if (imageReferers.size + paths.size > MAX_REFERER_ENTRIES) {
-            imageReferers.clear()
+        // 每个路径登记两份键：原始路径 + OkHttp 编码后的路径。
+        // 拦截器查表用的是 req.url.encodedPath，而 picTree 里是未编码的原始路径
+        // （实测含中文，如 /mh160tuku/d/<作品>_11105/...），两者不相等。
+        // 只存原始路径会让查表永远落空、批量下载时静默回退到 lastChapterUrl，等于没修。
+        val entries = paths.flatMap { path ->
+            val encoded = runCatching {
+                ("https://x.invalid" + path).toHttpUrl().encodedPath
+            }.getOrNull()
+            if (encoded != null && encoded != path) listOf(path, encoded) else listOf(path)
         }
-        for (p in paths) imageReferers[p] = chapterUrl
+        // 按章淘汰，不再整体 clear()：
+        // clear() 会连带抹掉在途下载中旧章节的映射，查表 miss 后回退到已被新章节覆盖的
+        // lastChapterUrl -> Referer 串章、旧章图片 415，恰是本表要防的 bug。
+        // 超限时只淘汰最久未登记的那几章，在途的最近章节始终保留。
+        val dropped = synchronized(refererLock) {
+            val old = refererPaths.remove(chapterUrl).orEmpty()
+            refererOrder.remove(chapterUrl)
+            refererPaths[chapterUrl] = entries
+            refererOrder.addLast(chapterUrl)
+            val removed = mutableListOf<String>()
+            removed.addAll(old)
+            var count = refererOrder.sumOf { refererPaths[it]?.size ?: 0 }
+            while (count > MAX_REFERER_ENTRIES || refererOrder.size > MAX_REFERER_CHAPTERS) {
+                if (refererOrder.size == 1) {
+                    // 只剩本章：只裁剪本章最旧的条目，不整章丢弃
+                    val only = refererOrder.first()
+                    val list = refererPaths[only] ?: break
+                    val keep = list.takeLast(MAX_REFERER_ENTRIES)
+                    removed.addAll(list.dropLast(keep.size))
+                    count -= list.size - keep.size
+                    refererPaths[only] = keep
+                    break
+                }
+                val oldest = refererOrder.removeFirst()
+                refererPaths.remove(oldest)?.let {
+                    removed.addAll(it)
+                    count -= it.size
+                }
+            }
+            // 只摘「已经没有任何存活章节还持有」的键：
+            // 同一路径可能被相邻章节重复登记，直接按 dropped 删除会把活映射一起抹掉。
+            val live = refererPaths.values.flatten().toHashSet()
+            removed.filter { it !in live }
+        }
+        for (key in dropped) imageReferers.remove(key)
+        for (key in entries) imageReferers[key] = chapterUrl
     }
 
     /**
      * 图片路径对应的 Referer：优先按路径精确命中，
-     * 查不到（如图片由站点换过目录）再回退到最近打开的章节。
+     * 查不到才退回图片站点换到子目录时再换回用户打开的章节。
      */
-    private fun imageRefererFor(path: String): String =
-        imageReferers[path] ?: lastChapterUrl.ifBlank { siteReferer }
+    private fun imageRefererFor(path: String): String {
+        imageReferers[path]?.let { return it }
+        // 调用方可能传未编码的原始路径，补一次编码查表
+        val encoded = runCatching {
+            ("https://x.invalid" + path).toHttpUrl().encodedPath
+        }.getOrNull()
+        if (encoded != null && encoded != path) imageReferers[encoded]?.let { return it }
+        return lastChapterUrl.ifBlank { siteReferer }
+    }
 
     /**
      * 探测哪台图床有图。
@@ -482,36 +546,35 @@ class LaiManHua : HttpSource() {
      * 响应体不读，拿到状态码即关闭，开销与 HEAD 相同。
      */
     private fun resolveImageHost(chapterUrl: String, firstPath: String): String {
-        // 已有可用主机就直接用，不发任何探测请求——绝大多数章节走到这里就返回了。
-        val cached = cachedImageHost
-        if (cached != null && System.currentTimeMillis() - cachedImageHostAt < IMAGE_HOST_TTL_MS) {
-            return cached
-        }
-
-        // 上一次成功的主机排最前，避免站点某台 CDN 长期失效时每章都先撞一次失败。
-        val ordered = IMAGE_HOSTS.sortedBy { if (it == cached) 0 else 1 }
-        for (host in ordered) {
-            try {
-                val req = Request.Builder()
-                    .url(host + firstPath)
-                    .get()
-                    .header("Referer", chapterUrl)
-                    .header("User-Agent", ua)
-                    .build()
-                client.newCall(req).execute().use { resp ->
-                    if (resp.isSuccessful) {
-                        cachedImageHost = host
-                        cachedImageHostAt = System.currentTimeMillis()
-                        return host
+        // 刚探测成功的直接复用，不做任何探测请求——否则每次开新章节都白打一次头请求。
+        preferredImageHost()?.let { return it }
+        synchronized(imageHostLock) {
+            preferredImageHost()?.let { return it }
+            val last = imageHostChoice.get()?.host
+            // 上次成功的那台排前面：否则某台 CDN 失效后每章都要先撞一次失败。
+            val ordered = IMAGE_HOSTS.sortedBy { if (it == last) 0 else 1 }
+            for (host in ordered) {
+                try {
+                    val req = Request.Builder()
+                        .url(host + firstPath)
+                        .get()
+                        .header("Referer", chapterUrl)
+                        .header("User-Agent", ua)
+                        .build()
+                    client.newCall(req).execute().use { resp ->
+                        if (resp.isSuccessful) {
+                            rememberImageHost(host)
+                            return host
+                        }
                     }
+                } catch (_: IOException) {
+                    // next host
                 }
-            } catch (_: IOException) {
-                // next host
             }
+            // 全部探测失败也照常返回首选主机：ImageHostFallbackInterceptor 会在
+            // 真正取图时在后台切换，没必要在这里让整个章节打不开。
+            return ordered.first()
         }
-        // 全部探测失败也照常返回首选主机：ImageHostFallbackInterceptor 会在真正
-        // 加载图片时逐台切换，没必要在这里让整个章节打不开。
-        return ordered.first()
     }
 
     private fun extractPicTree(document: Document, chapterUrl: String): String {
@@ -899,6 +962,10 @@ class LaiManHua : HttpSource() {
         // 「图片路径 → 章节页」映射上限，约合 60 章 × 40 页，够一批批量下载用。
         private const val MAX_REFERER_ENTRIES = 2400
 
+        // 同时最多保留多少章。每章约 60 页 x 2 键 = 120 键，20 章正好压在 2400 上限内；
+        // 按章整体淘汰而不是整体 clear()，保证在途下载的最近章节始终有映射。
+        private const val MAX_REFERER_CHAPTERS = 20
+
         private val MODE_NAMES = arrayOf("漫画排行", "漫画分类")
 
         // 与原站 div.allTop 块内 h3 标题严格一致（实测 15 个，顺序一致）
@@ -939,11 +1006,29 @@ class LaiManHua : HttpSource() {
     }
 
     /** 已探测可用的图片主机及探测时间 */
-    @Volatile
-    private var cachedImageHost: String? = null
+    /**
+     * 探测得出的图片主机 + 探测时刻。
+     *
+     * 两件事必须原子绑定：分成两个 @Volatile 字段时读者可能拿到
+     * 「新主机 + 旧时间」而多探一次，或「旧主机 + 新时间」而在 10 分钟内
+     * 一直沿用一台已经失效的 CDN。
+     */
+    private data class ImageHostChoice(val host: String, val at: Long)
 
-    @Volatile
-    private var cachedImageHostAt: Long = 0L
+    private val imageHostChoice = java.util.concurrent.atomic.AtomicReference<ImageHostChoice?>(null)
+
+    /** 探测串行化，避免并发开章时互相覆盖探测结果。 */
+    private val imageHostLock = Any()
+
+    /** 命中 TTL 内才会返回；过期返回 null，让调用方重新探测。 */
+    private fun preferredImageHost(): String? {
+        val choice = imageHostChoice.get() ?: return null
+        return if (System.currentTimeMillis() - choice.at < IMAGE_HOST_TTL_MS) choice.host else null
+    }
+
+    private fun rememberImageHost(host: String) {
+        imageHostChoice.set(ImageHostChoice(host, System.currentTimeMillis()))
+    }
 
     /**
      * 单飞 + 分档缓存。只有详情页与章节页走这里（搜索/榜单/最新由各自的 *Parse
@@ -1059,6 +1144,12 @@ class LaiManHua : HttpSource() {
                 throw vpnDirectError(null)
             }
             val direct = route.client ?: throw vpnDirectError(null)
+            // 直连是另一个 Call 对象，Mihon 取消下载时取消不到它，线程会一直占着
+            // 直到连接/读取超时。执行前先查一次取消状态，并给直连 client 设总时长上限
+            // （callTimeout），保证取消后最多再占用 30 秒而不是无限期。
+            if (runCatching { chain.call().isCanceled() }.getOrDefault(false)) {
+                throw IOException("Canceled", null)
+            }
             return try {
                 direct.newCall(request).execute()
             } catch (e: Exception) {
@@ -1086,11 +1177,18 @@ class LaiManHua : HttpSource() {
     private object DirectNetworkRouter {
         private const val MAX_CLIENTS = 4
 
+        /** 反射拿不到 Context 时的重试冷却：VPN 接管/恢复会改变结果，不能一次失败就永久放弃。 */
+        private const val CONTEXT_RETRY_COOLDOWN_MS = 60_000L
+
         @Volatile
         private var appContext: Context? = null
 
         @Volatile
         private var contextResolved = false
+
+        /** 反射找不到 Context 时的重试冷却，避免每个请求都白扫一遍拦截器。 */
+        @Volatile
+        private var nextContextAttemptAt = 0L
 
         private val clients = ConcurrentHashMap<Network, OkHttpClient>()
 
@@ -1112,17 +1210,20 @@ class LaiManHua : HttpSource() {
          *
          * @return 是否真的移除了一个 client（没有可淘汰对象时返回 false）
          */
-        private fun evictLeastRecentlyUsed(exclude: Network): Boolean {
+        private fun evictLeastRecentlyUsed(exclude: Network): OkHttpClient? {
             val victim = clientLastUsed.entries
                 .asSequence()
                 .filter { it.key != exclude }
                 .minByOrNull { it.value }
                 ?.key
                 ?: clients.keys.firstOrNull { it != exclude }
-                ?: return false
+                ?: return null
+            // 先摘 clients 再摘 clientLastUsed：反过来时，两条语句之间若有人 touch(victim)
+            // 会把已淘汰的键写回 clientLastUsed，留下「有记录、无 client」的僵尸键，
+            // 下次淘汰选中它时 clients.remove 返回 null、容量没降。
+            val removed = clients.remove(victim)
             clientLastUsed.remove(victim)
-            clients.remove(victim)?.connectionPool?.evictAll()
-            return true
+            return removed
         }
 
         @Suppress("DEPRECATION")
@@ -1181,15 +1282,25 @@ class LaiManHua : HttpSource() {
                         .dns(DirectNetworkDns(direct))
                         .proxy(Proxy.NO_PROXY)
                         .connectionPool(ConnectionPool(8, 5, TimeUnit.MINUTES))
+                        // 直连 client 由 baseClient.newBuilder() 继承来，默认会带上
+                        // 30 秒心跳。直连池最多 4 个、每个 8 条连接，全在心跳等于
+                        // 移动网络持续射频唤醒；这里显式关掉。
+                        .pingInterval(0, TimeUnit.SECONDS)
+                        // 兜底上限：外层取消传不进来，靠它保证线程最终释放。
+                        .callTimeout(30, TimeUnit.SECONDS)
                         .build()
                 }.getOrNull() ?: return DirectRoute(true, null)
 
                 // 每次只新增一个 client，淘汰一个就够；没有可淘汰对象时 evict 返回 false。
-                if (clients.size >= MAX_CLIENTS) {
+                val evicted = if (clients.size >= MAX_CLIENTS) {
                     evictLeastRecentlyUsed(direct)
+                } else {
+                    null
                 }
                 clients[direct] = directClient
                 touch(direct)
+                // evictAll() 会关 socket 可能阻塞 I/O，放到锁外执行。
+                evicted?.connectionPool?.evictAll()
                 return DirectRoute(true, directClient)
             }
         }
@@ -1204,9 +1315,11 @@ class LaiManHua : HttpSource() {
         private fun resolveContext(baseClient: OkHttpClient): Context? {
             appContext?.let { return it }
             if (contextResolved) return null
+            if (System.currentTimeMillis() < nextContextAttemptAt) return null
             synchronized(this) {
                 appContext?.let { return it }
                 if (contextResolved) return null
+                if (System.currentTimeMillis() < nextContextAttemptAt) return null
 
                 for (interceptor in baseClient.interceptors) {
                     val found = findContext(interceptor)
@@ -1223,7 +1336,13 @@ class LaiManHua : HttpSource() {
                         app?.let { applicationContext(it) }
                     }.getOrNull()
                 }
-                contextResolved = true
+                // 只有真正拿到 Context 才置位。以前无论成败都置 true，
+                // 首次反射失败后直连能力永久失效，只能重启进程。
+                if (appContext != null) {
+                    contextResolved = true
+                } else {
+                    nextContextAttemptAt = System.currentTimeMillis() + CONTEXT_RETRY_COOLDOWN_MS
+                }
             }
             return appContext
         }
@@ -1385,9 +1504,13 @@ class LaiManHua : HttpSource() {
             val req = chain.request()
             if (req.method != "GET") return chain.proceed(req)
 
+            // 图片不做 HTTP 重试：ImageHostFallbackInterceptor 本来就会换主机重试，
+            // 两层叠加时单张图片最坏 3 主机 x 2 次 = 6 个请求，既慢又容易被 CDN 限流。
+            // 图片失败交给上层（Coil）统一处理。
             val isPage = isSiteHost(req.url.host, siteHost)
-            val maxRetries = if (isPage) PAGE_MAX_RETRIES else IMAGE_MAX_RETRIES
-            val baseDelay = if (isPage) PAGE_BACKOFF_MS else IMAGE_BACKOFF_MS
+            if (!isPage) return chain.proceed(req)
+            val maxRetries = PAGE_MAX_RETRIES
+            val baseDelay = PAGE_BACKOFF_MS
             var timeoutRetries = 0
             fun proceedWithTimeoutRetry(): Response {
                 while (true) {
@@ -1423,8 +1546,6 @@ class LaiManHua : HttpSource() {
             private const val PAGE_BACKOFF_MS = 800L
             private const val PAGE_TIMEOUT_RETRIES = 1
             private const val PAGE_TIMEOUT_BACKOFF_MS = 350L
-            private const val IMAGE_MAX_RETRIES = 1
-            private const val IMAGE_BACKOFF_MS = 250L
         }
     }
 }
