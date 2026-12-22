@@ -913,10 +913,25 @@ object Regression {
             // ConcurrentHashMap 的迭代顺序不保证访问序，拿 keys.firstOrNull 淘汰等于
             // 随机丢连接池。这条用例直接盯源码结构：必须存在按最后使用序号挑选牺牲者的
             // 逻辑，且不能再出现无序遍历 keys 后直接删除的写法。
-            val src = java.io.File(
-                java.io.File(System.getProperty("lmh.src")).absolutePath,
-            )
-            require(src.isFile) { "找不到源码：${src.absolutePath}" }
+            // 源码路径优先取 -Dlmh.src；没传就按「回归目录/../../src」推，
+            // 保证 run.ps1 与 run.sh（CI 走后者）行为一致，不依赖谁记得加参数。
+            val explicit = System.getProperty("lmh.src")
+            val src = if (explicit != null) {
+                java.io.File(explicit)
+            } else {
+                val rel = java.io.File(
+                    "src/main/kotlin/eu/kanade/tachiyomi/extension/zh/laimanhua/LaiManHua.kt",
+                )
+                var dir = java.io.File(".").absoluteFile
+                var found: java.io.File? = null
+                while (dir != null) {
+                    val candidate = java.io.File(dir, rel.path)
+                    if (candidate.isFile) { found = candidate; break }
+                    dir = dir.parentFile
+                }
+                found
+            }
+            require(src != null && src.isFile) { "找不到源码文件 LaiManHua.kt" }
             val text = src.readText(Charsets.UTF_8)
             require(text.contains("evictLeastRecentlyUsed")) {
                 "缺少按使用顺序淘汰的方法"
