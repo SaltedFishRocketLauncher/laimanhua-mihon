@@ -27,6 +27,7 @@ import okhttp3.Response
 import okhttp3.HttpUrl.Companion.toHttpUrl
 import org.jsoup.Jsoup
 import org.jsoup.nodes.Document
+import org.jsoup.nodes.Element
 import rx.Observable
 import java.io.IOException
 import java.net.Inet4Address
@@ -387,23 +388,23 @@ class LaiManHua : HttpSource() {
         }
 
         // 选择器兜底：若站点改了模板外壳（列表容器类名/ID 变化），改用正则从 HTML 直接
-        // 提取章节链接。要求路径形如 /kanmanhua/{slug}/{数字}.html，其中末段必须是纯数字，
-        // 以此排除分类分页（如 /kanmanhua/rexue/1.html，末段也是数字但分类名是已知的
-        // zaixian_* / 分类拼音，不会同时满足「未知 slug + 数字章号」），
-        // 避免误收导航链接。
+        // 提取章节链接。两道排除，缺一不可：
+        //  1. 按分类 slug 精确排除——分类分页是 /kanmanhua/{分类}/1.html，
+        //     只用数字阈值判断，站点一旦改用小号章节 ID 就会把分类页收成章节；
+        //  2. 末段 ID 必须 >= CHAPTER_ID_MIN——章节 ID 实测亿级，分类页码是个位/十位。
         val html = document.outerHtml()
-        val regex = Regex("href=\"(/kanmanhua/[\\w\\-]+/(\\d+)\\.html)\"")
+        val regex = Regex("href=\"(/kanmanhua/([\\w\\-]+)/(\\d+)\\.html)\"")
         val seen = LinkedHashSet<String>()
         val chapters = ArrayList<SChapter>()
         for (m in regex.findAll(html)) {
             val path = m.groupValues[1]
-            val id = m.groupValues[2].toLongOrNull() ?: continue
-            // 章节号是站点内部大 ID（实测亿级）；分类分页末段是个位/十位小数字。
-            // 用 >=100 阈值排除分页链接，避免兜底时误收导航页。
+            val slug = m.groupValues[2]
+            if (slug in CATEGORY_SLUGS) continue
+            val id = m.groupValues[3].toLongOrNull() ?: continue
             if (id < CHAPTER_ID_MIN) continue
             if (!seen.add(path)) continue
             val chapter = SChapter.create()
-            chapter.name = m.groupValues[2] // 章节号作为兜底标题，避免空白标题
+            chapter.name = m.groupValues[3] // 章节号作为兜底标题，避免空白标题
             chapter.url = path
             chapters.add(chapter)
         }
@@ -574,15 +575,8 @@ class LaiManHua : HttpSource() {
         val seen = LinkedHashSet<String>()
         val mangas = ArrayList<SManga>()
         for (block in blocks) {
-            for (a in block.select("li a.vtip")) {
-                val path = stripDomain(a.attr("href"))
-                if (path.isBlank() || !seen.add(path)) continue
-                val manga = SManga.create()
-                manga.url = path
-                manga.title = a.attr("title").trim().ifEmpty { a.text().trim() }
-                // 实测：榜单页封面在 <a class="vtip" i="..."> 的 i 属性上
-                manga.thumbnail_url = normalizeThumb(a.attr("i"))
-                mangas.add(manga)
+            for (manga in parseRankItems(block)) {
+                if (seen.add(manga.url)) mangas.add(manga)
             }
         }
 
@@ -752,15 +746,26 @@ class LaiManHua : HttpSource() {
             )
         }
         val block = blocks[index]
-        return block.select("li a.vtip").map { a ->
-            val manga = SManga.create()
-            manga.url = stripDomain(a.attr("href"))
-            manga.title = a.attr("title").trim().ifEmpty { a.text().trim() }
-            // 实测：榜单页封面同样在 <a class="vtip" i="..."> 的 i 属性上
-            manga.thumbnail_url = normalizeThumb(a.attr("i"))
-            manga
-        }
+        return parseRankItems(block)
     }
+
+    /**
+     * 解析单个榜单容器内的作品条目。
+     *
+     * 热门页（合并全部榜单）与风云榜（取指定榜单）用的是同一份 DOM 结构，
+     * 解析规则抽到这里，避免两处各改一半导致行为分叉。
+     * 实测：条目是 `li a.vtip`，标题在 title 属性，封面在 i 属性上。
+     */
+    private fun parseRankItems(block: Element): List<SManga> =
+        block.select("li a.vtip").mapNotNull { a ->
+            val path = stripDomain(a.attr("href"))
+            if (path.isBlank()) return@mapNotNull null
+            SManga.create().apply {
+                url = path
+                title = a.attr("title").trim().ifEmpty { a.text().trim() }
+                thumbnail_url = normalizeThumb(a.attr("i"))
+            }
+        }
 
     override fun getFilterList(): FilterList = FilterList(
         // Mihon 约定：表头仅作分组标题，不参与筛选。
@@ -922,6 +927,15 @@ class LaiManHua : HttpSource() {
             "shenghuo", "qita", "zhanzheng",
         )
 
+        /**
+         * 已知的分类 slug 全集：章节兜底正则据此排除分类分页链接。
+         * 与 [CATEGORY_PATHS] 同源，再补上站点在用的单页入口与分类页里出现过的其它 slug。
+         */
+        private val CATEGORY_SLUGS: Set<String> = buildSet {
+            addAll(CATEGORY_PATHS)
+            addAll(listOf("zaixian_lianzai", "zaixian_wanjie", "zaixian_hit", "zaixian_recent"))
+        }
+
     }
 
     /** 已探测可用的图片主机及探测时间 */
@@ -1080,6 +1094,37 @@ class LaiManHua : HttpSource() {
 
         private val clients = ConcurrentHashMap<Network, OkHttpClient>()
 
+        /** 每个直连 client 的最后使用序号（自增计数器，等价于「最后使用时刻」且不受系统时钟回拨影响） */
+        private val clientLastUsed = ConcurrentHashMap<Network, Long>()
+
+        private val useCounter = java.util.concurrent.atomic.AtomicLong()
+
+        private fun touch(network: Network) {
+            clientLastUsed[network] = useCounter.incrementAndGet()
+        }
+
+        /**
+         * 淘汰最久未使用的直连 client。
+         *
+         * 不能拿 `clients.keys.firstOrNull`：ConcurrentHashMap 的迭代顺序既不保证插入序
+         * 也不保证访问序，等于随机丢一个连接池，正在下载的章节会被顺手清掉。
+         * 按最后使用序号淘汰，命中率最高。
+         *
+         * @return 是否真的移除了一个 client（没有可淘汰对象时返回 false）
+         */
+        private fun evictLeastRecentlyUsed(exclude: Network): Boolean {
+            val victim = clientLastUsed.entries
+                .asSequence()
+                .filter { it.key != exclude }
+                .minByOrNull { it.value }
+                ?.key
+                ?: clients.keys.firstOrNull { it != exclude }
+                ?: return false
+            clientLastUsed.remove(victim)
+            clients.remove(victim)?.connectionPool?.evictAll()
+            return true
+        }
+
         @Suppress("DEPRECATION")
         fun resolve(baseClient: OkHttpClient): DirectRoute {
             if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M) return DirectRoute(false, null)
@@ -1119,9 +1164,15 @@ class LaiManHua : HttpSource() {
                     ?.first
             }.getOrNull() ?: return DirectRoute(true, null)
 
-            clients[direct]?.let { return DirectRoute(true, it) }
+            clients[direct]?.let {
+                touch(direct)
+                return DirectRoute(true, it)
+            }
             synchronized(this) {
-                clients[direct]?.let { return DirectRoute(true, it) }
+                clients[direct]?.let {
+                    touch(direct)
+                    return DirectRoute(true, it)
+                }
                 val directClient = runCatching {
                     val builder = baseClient.newBuilder()
                     // 直连 client 只负责传输层；外层拦截器已经处理 Referer/重试/图片主机切换。
@@ -1133,13 +1184,12 @@ class LaiManHua : HttpSource() {
                         .build()
                 }.getOrNull() ?: return DirectRoute(true, null)
 
+                // 每次只新增一个 client，淘汰一个就够；没有可淘汰对象时 evict 返回 false。
                 if (clients.size >= MAX_CLIENTS) {
-                    val oldest = clients.keys.firstOrNull { it != direct }
-                    if (oldest != null) {
-                        clients.remove(oldest)?.connectionPool?.evictAll()
-                    }
+                    evictLeastRecentlyUsed(direct)
                 }
                 clients[direct] = directClient
+                touch(direct)
                 return DirectRoute(true, directClient)
             }
         }

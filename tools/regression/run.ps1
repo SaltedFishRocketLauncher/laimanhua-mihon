@@ -90,7 +90,7 @@ try {
 
     Write-Host "运行回归..."
     # -Dfile.encoding 必须整体作为单个参数，拆开会被当成 classpath 片段。
-    & $Java '-Dfile.encoding=UTF-8' -cp "$out;$classpathStr" `
+    & $Java '-Dfile.encoding=UTF-8' "-Dlmh.src=$src" -cp "$out;$classpathStr" `
         eu.kanade.tachiyomi.extension.zh.laimanhua.Regression (Join-Path $PSScriptRoot 'fixtures')
     $code = $LASTEXITCODE
 } finally {

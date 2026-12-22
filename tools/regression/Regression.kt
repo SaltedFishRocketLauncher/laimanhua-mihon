@@ -6,6 +6,7 @@ import android.net.Network
 import android.net.NetworkCapabilities
 import android.os.Build
 import eu.kanade.tachiyomi.source.model.FilterList
+import eu.kanade.tachiyomi.source.model.SChapter
 import eu.kanade.tachiyomi.source.model.SManga
 import okhttp3.Call
 import okhttp3.Connection
@@ -167,6 +168,21 @@ object Regression {
             arrayOf(org.jsoup.nodes.Document::class.java, String::class.java),
             document,
             label,
+        ) as String
+
+        @Suppress("UNCHECKED_CAST")
+        fun chapters(document: org.jsoup.nodes.Document, url: String): List<SChapter> = invoke(
+            "parseChapters",
+            arrayOf(org.jsoup.nodes.Document::class.java, String::class.java),
+            document,
+            url,
+        ) as List<SChapter>
+
+        fun picTree(document: org.jsoup.nodes.Document, url: String) = invoke(
+            "extractPicTree",
+            arrayOf(org.jsoup.nodes.Document::class.java, String::class.java),
+            document,
+            url,
         ) as String
     }
 
@@ -841,7 +857,103 @@ object Regression {
             require(got == "集英社") { "got=$got" }
         }
 
-        println("RESULT passed=$passed failed=$failed total=51")
+        // ---------------------------------------------------------------- 本轮修复
+
+        check("chapter fallback skips category pages by slug") {
+            val h = Harness()
+            // 外壳类名全部改掉，逼着走正则兜底；同时混入分类分页链接。
+            // 关键：分类页码刻意取 >= 100（150 / 320 / 100），这样「ID >= CHAPTER_ID_MIN」
+            // 那道闸放行它们——只有 slug 精确排除能拦住。用小页码做用例的话，
+            // 测试会被 ID 阈值顺便兜住，测不出 slug 逻辑是否存在。
+            val html = """
+                <html><body>
+                  <div class="totally-renamed">
+                    <a href="/kanmanhua/rexue/150.html">热血 第150页</a>
+                    <a href="/kanmanhua/shaonv/320.html">少女 第320页</a>
+                    <a href="/kanmanhua/zaixian_wanjie/100.html">完结 第100页</a>
+                    <a href="/kanmanhua/doupocangqiong/987654.html">第一话</a>
+                    <a href="/kanmanhua/doupocangqiong/987655.html">第二话</a>
+                  </div>
+                </body></html>
+            """.trimIndent()
+            val got = h.chapters(
+                org.jsoup.Jsoup.parse(html),
+                "https://www.laimanhua88.com/kanmanhua/doupocangqiong/",
+            )
+            require(got.size == 2) { "分类页被误收成章节，size=${got.size} -> ${got.map { it.url }}" }
+            require(got.none { it.url.contains("rexue") || it.url.contains("shaonv") || it.url.contains("wanjie") }) {
+                "分类 slug 未排除：${got.map { it.url }}"
+            }
+        }
+
+        check("rank items parsing is shared and skips empty hrefs") {
+            val h = Harness()
+            val html = """
+                <html><body>
+                  <div class="allTop">
+                    <ul>
+                      <li><a class="vtip" href="/kanmanhua/a/1.html" title="作品A" i="/pic/a.jpg"></a></li>
+                      <li><a class="vtip" href="" title="空链接"></a></li>
+                      <li><a class="vtip" href="/kanmanhua/b/2.html" title="作品B" i="/pic/b.jpg"></a></li>
+                    </ul>
+                  </div>
+                </body></html>
+            """.trimIndent()
+            val got = h.rankBlock(html, 0)
+            require(got.size == 2) { "空 href 未被跳过，size=${got.size}" }
+            require(got[0].title == "作品A" && got[1].title == "作品B") {
+                "标题解析异常：${got.map { it.title }}"
+            }
+            require(got[0].thumbnail_url?.endsWith("/pic/a.jpg") == true) {
+                "封面解析异常：${got[0].thumbnail_url}"
+            }
+        }
+
+        check("direct client eviction uses last-used order, not map iteration") {
+            // ConcurrentHashMap 的迭代顺序不保证访问序，拿 keys.firstOrNull 淘汰等于
+            // 随机丢连接池。这条用例直接盯源码结构：必须存在按最后使用序号挑选牺牲者的
+            // 逻辑，且不能再出现无序遍历 keys 后直接删除的写法。
+            val src = java.io.File(
+                java.io.File(System.getProperty("lmh.src")).absolutePath,
+            )
+            require(src.isFile) { "找不到源码：${src.absolutePath}" }
+            val text = src.readText(Charsets.UTF_8)
+            require(text.contains("evictLeastRecentlyUsed")) {
+                "缺少按使用顺序淘汰的方法"
+            }
+            require(text.contains("minByOrNull { it.value }")) {
+                "淘汰未按最后使用序号挑选牺牲者"
+            }
+            require(!text.contains("val oldest = clients.keys.firstOrNull")) {
+                "仍残留无序淘汰写法：clients.keys.firstOrNull"
+            }
+            // touch() 必须在命中缓存和新建 client 两处都调用，否则「最后使用」不更新。
+            require(Regex("touch\\(direct\\)").findAll(text).count() >= 3) {
+                "touch() 调用点不足，最后使用时间可能不更新"
+            }
+        }
+
+        check("rank list dedupes across blocks") {
+            val h = Harness()
+            val html = """
+                <html><body>
+                  <div class="allTop"><ul>
+                    <li><a class="vtip" href="/kanmanhua/same/1.html" title="同一本"></a></li>
+                  </ul></div>
+                  <div class="allTop"><ul>
+                    <li><a class="vtip" href="/kanmanhua/same/1.html" title="同一本"></a></li>
+                    <li><a class="vtip" href="/kanmanhua/other/2.html" title="另一本"></a></li>
+                  </ul></div>
+                </body></html>
+            """.trimIndent()
+            val r = Request.Builder()
+                .url("https://www.laimanhua88.com/kanmanhua/zaixian_hit.html")
+                .build()
+            val p = h.popularParse(response(r, html))
+            require(p.mangas.size == 2) { "跨榜去重失败，size=${p.mangas.size}" }
+        }
+
+        println("RESULT passed=$passed failed=$failed total=${passed + failed}")
         if (failed > 0) kotlin.system.exitProcess(1)
     }
 }
