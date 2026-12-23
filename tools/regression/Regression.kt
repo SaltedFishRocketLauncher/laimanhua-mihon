@@ -197,6 +197,8 @@ object Regression {
     /** Minimal OkHttp chain for the image-host fallback test. */
     private class FakeChain(
         private val req: Request,
+        /** 记录被拦截器改写后的超时，用来证明冷启动放宽真的生效。 */
+        val timeoutLog: MutableList<Pair<Int, Int>>? = null,
         private val handler: (Request) -> Response,
     ) : Interceptor.Chain {
         override fun request(): Request = req
@@ -204,7 +206,10 @@ object Regression {
         override fun connection(): Connection? = null
         override fun call(): Call = throw UnsupportedOperationException("not used")
         override fun connectTimeoutMillis(): Int = 0
-        override fun withConnectTimeout(timeout: Int, unit: TimeUnit): Interceptor.Chain = this
+        override fun withConnectTimeout(timeout: Int, unit: TimeUnit): Interceptor.Chain {
+            timeoutLog?.add(timeout to unit.toSeconds(timeout.toLong()).toInt())
+            return this
+        }
         override fun readTimeoutMillis(): Int = 0
         override fun withReadTimeout(timeout: Int, unit: TimeUnit): Interceptor.Chain = this
         override fun writeTimeoutMillis(): Int = 0
@@ -638,6 +643,61 @@ object Regression {
                 error.message.orEmpty().contains("已重试一次") &&
                 error.message.orEmpty().contains("zaixian_hit.html")) {
                 "error=$error attempts=$attempts"
+            }
+        }
+        check("first page request after cold start widens connect timeout") {
+            val cls = Class.forName(
+                "eu.kanade.tachiyomi.extension.zh.laimanhua.LaiManHua\$RetryInterceptor",
+            )
+            val ctor = cls.declaredConstructors.first { it.parameterCount == 1 }
+            ctor.isAccessible = true
+            val interceptor = ctor.newInstance("www.laimanhua88.com") as Interceptor
+            val req = Request.Builder()
+                .url("https://www.laimanhua88.com/kanmanhua/zaixian_hit.html").build()
+            val log = ArrayList<Pair<Int, Int>>()
+            val chain = FakeChain(req, timeoutLog = log) { r -> response(r, "ok") }
+            interceptor.intercept(chain)
+            // 冷启动第一次必须真的调用 withConnectTimeout，且秒数大于热路径的 10s。
+            require(log.size == 1 && log[0].second >= 30) { "log=$log" }
+        }
+        check("cold start widening applies only to the first request") {
+            val cls = Class.forName(
+                "eu.kanade.tachiyomi.extension.zh.laimanhua.LaiManHua\$RetryInterceptor",
+            )
+            val ctor = cls.declaredConstructors.first { it.parameterCount == 1 }
+            ctor.isAccessible = true
+            val interceptor = ctor.newInstance("www.laimanhua88.com") as Interceptor
+            val req = Request.Builder()
+                .url("https://www.laimanhua88.com/kanmanhua/zaixian_hit.html").build()
+            val log = ArrayList<Pair<Int, Int>>()
+            val chain = FakeChain(req, timeoutLog = log) { r -> response(r, "ok") }
+            interceptor.intercept(chain)
+            interceptor.intercept(chain)
+            // 第二次必须回到热路径口径，否则每次请求都在等 30 秒。
+            require(log.size == 1) { "log=$log" }
+        }
+        check("timeout error carries per-request timing evidence") {
+            val cls = Class.forName(
+                "eu.kanade.tachiyomi.extension.zh.laimanhua.LaiManHua\$RetryInterceptor",
+            )
+            val ctor = cls.declaredConstructors.first { it.parameterCount == 1 }
+            ctor.isAccessible = true
+            val interceptor = ctor.newInstance("www.laimanhua88.com") as Interceptor
+            val req = Request.Builder()
+                .url("https://www.laimanhua88.com/kanmanhua/zaixian_hit.html").build()
+            var attempts = 0
+            val error = thrown {
+                interceptor.intercept(FakeChain(req) { _ ->
+                    attempts++
+                    throw SocketTimeoutException("site did not respond")
+                })
+            }
+            // 用户拿不到 logcat，异常消息就是唯一可截图的证据来源：
+            // 必须带出「冷启动/热」标签与每次尝试的真实毫秒数。
+            val msg = error.message.orEmpty()
+            require(attempts == 2 && msg.contains("耗时明细") && msg.contains("冷启动") &&
+                msg.contains("timeout")) {
+                "attempts=$attempts msg=$msg"
             }
         }
         check("image GET does not retry socket timeout at page layer") {

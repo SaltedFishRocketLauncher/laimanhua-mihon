@@ -131,6 +131,8 @@ class LaiManHua : HttpSource() {
         )
         // 显式超时：源站 TTFB 实测可达 10s，默认 readTimeout 10s 会擦边失败；
         // 代理环境下握手更慢，留出余量但不要无限等待。
+        // 冷启动（装好后第一次、或进程被回收后）还要额外付 DNS + TLS + VPN 探测的代价，
+        // 由 RetryInterceptor 用 chain.withConnectTimeout 单独放宽，这里保持热路径口径不变。
         .connectTimeout(10, TimeUnit.SECONDS)
         .readTimeout(20, TimeUnit.SECONDS)
         .writeTimeout(10, TimeUnit.SECONDS)
@@ -1177,8 +1179,12 @@ class LaiManHua : HttpSource() {
     private object DirectNetworkRouter {
         private const val MAX_CLIENTS = 4
 
-        /** 反射拿不到 Context 时的重试冷却：VPN 接管/恢复会改变结果，不能一次失败就永久放弃。 */
-        private const val CONTEXT_RETRY_COOLDOWN_MS = 60_000L
+        /**
+         * 反射拿不到 Context 时的重试冷却：VPN 接管/恢复会改变结果，不能一次失败就永久放弃。
+         * 原值 60s 太长——冷启动第一次探测失败后，用户要干等一分钟才会重试，
+         * 表现为「第一次进去很慢/超时，第二次才好」。15s 足够避开每请求白扫，又不至于卡死。
+         */
+        private const val CONTEXT_RETRY_COOLDOWN_MS = 15_000L
 
         @Volatile
         private var appContext: Context? = null
@@ -1500,6 +1506,22 @@ class LaiManHua : HttpSource() {
      * 图片交给图床切换处理，HEAD 探测与非幂等请求均不在这里重试。
      */
     private class RetryInterceptor(private val siteHost: String) : Interceptor {
+        /**
+         * 进程启动后的第一次页面请求要额外付 DNS 解析、TLS 握手、VPN/直连探测的代价，
+         * 热路径的 10s connectTimeout 在冷启动时会擦边失败，表现为「装好第一次超时」。
+         * 这里只给第一次请求放宽，之后立刻回到正常口径，不拖慢日常使用。
+         */
+        private val coldStartPending = java.util.concurrent.atomic.AtomicBoolean(true)
+
+        /**
+         * 最近若干次请求的耗时摘要，用于失败时把证据直接写进异常消息。
+         *
+         * 为什么不用 android.util.Log：用户拿不到 logcat，报告「第一次很慢」时只能凭感觉；
+         * 而异常消息会被 Mihon 直接显示在界面上，用户截个图就能把真实耗时带回来。
+         * 只保留最近几次，避免内存无界增长。
+         */
+        private val recentTimings = ArrayDeque<String>()
+
         override fun intercept(chain: Interceptor.Chain): Response {
             val req = chain.request()
             if (req.method != "GET") return chain.proceed(req)
@@ -1514,17 +1536,32 @@ class LaiManHua : HttpSource() {
             var timeoutRetries = 0
             fun proceedWithTimeoutRetry(): Response {
                 while (true) {
+                    val cold = coldStartPending.get()
+                    val started = System.nanoTime()
                     try {
-                        return chain.proceed(req)
+                        val timed = if (coldStartPending.compareAndSet(true, false)) {
+                            chain.withConnectTimeout(COLD_START_CONNECT_TIMEOUT_S, TimeUnit.SECONDS)
+                                .withReadTimeout(COLD_START_READ_TIMEOUT_S, TimeUnit.SECONDS)
+                        } else {
+                            chain
+                        }
+                        val result = timed.proceed(req)
+                        recordTiming(req, started, cold, "ok ${result.code}")
+                        return result
                     } catch (e: SocketTimeoutException) {
+                        recordTiming(req, started, cold, "timeout")
                         if (!isPage) throw e
                         if (timeoutRetries >= PAGE_TIMEOUT_RETRIES) {
                             throw SocketTimeoutException(
-                                "站点页面直连超时（${req.url}）：已重试一次，请确认当前网络能直连原站",
+                                "站点页面直连超时（${req.url}）：已重试一次，请确认当前网络能直连原站。" +
+                                    "耗时明细：${timingReport()}",
                             ).apply { initCause(e) }
                         }
                         timeoutRetries++
                         Thread.sleep(PAGE_TIMEOUT_BACKOFF_MS)
+                    } catch (e: IOException) {
+                        recordTiming(req, started, cold, "io ${e.javaClass.simpleName}")
+                        throw e
                     }
                 }
             }
@@ -1541,11 +1578,30 @@ class LaiManHua : HttpSource() {
             return response
         }
 
+        private fun recordTiming(req: Request, startedNanos: Long, cold: Boolean, outcome: String) {
+            val ms = (System.nanoTime() - startedNanos) / 1_000_000
+            val tag = if (cold) "冷启动" else "热"
+            val line = "${req.url.encodedPath} ${ms}ms($tag,$outcome)"
+            synchronized(recentTimings) {
+                recentTimings.addLast(line)
+                while (recentTimings.size > MAX_TIMING_RECORDS) recentTimings.removeFirst()
+            }
+        }
+
+        /** 把最近几次请求耗时拼成一行，供异常消息直接展示。 */
+        private fun timingReport(): String = synchronized(recentTimings) {
+            if (recentTimings.isEmpty()) "无记录" else recentTimings.joinToString(" | ")
+        }
+
         companion object {
             private const val PAGE_MAX_RETRIES = 2
             private const val PAGE_BACKOFF_MS = 800L
             private const val PAGE_TIMEOUT_RETRIES = 1
             private const val PAGE_TIMEOUT_BACKOFF_MS = 350L
+            // withConnectTimeout / withReadTimeout 的入参是 Int，单位由 TimeUnit 决定。
+            private const val COLD_START_CONNECT_TIMEOUT_S = 30
+            private const val COLD_START_READ_TIMEOUT_S = 30
+            private const val MAX_TIMING_RECORDS = 6
         }
     }
 }
