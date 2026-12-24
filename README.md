@@ -36,7 +36,7 @@ https://raw.githubusercontent.com/SaltedFishRocketLauncher/laimanhua-mihon/repo/
 | 章节 | `div.plist` → `#chapterList` → 正则三级兜底，按章节号去重 |
 | 图片 | `picTree` / `qTcms_S_m_murl_e` 内联列表解码，三台 CDN 自动切换，每页独立 Referer |
 
-网络层：默认直连（绕过系统代理）、IPv4 优先、5xx 分级退避、图片主机失败自动切换、详情与章节请求单飞合并。
+网络层：代理策略完全跟随 Mihon 与系统（插件不干预）、IPv4 优先、5xx 分级退避、图片主机失败自动切换、详情与章节请求单飞合并。
 
 ## 已知限制
 

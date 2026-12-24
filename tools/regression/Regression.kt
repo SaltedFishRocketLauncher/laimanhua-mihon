@@ -1,10 +1,5 @@
 package eu.kanade.tachiyomi.extension.zh.laimanhua
 
-import android.content.Context
-import android.net.ConnectivityManager
-import android.net.Network
-import android.net.NetworkCapabilities
-import android.os.Build
 import eu.kanade.tachiyomi.source.model.FilterList
 import eu.kanade.tachiyomi.source.model.SChapter
 import eu.kanade.tachiyomi.source.model.SManga
@@ -17,7 +12,6 @@ import okhttp3.Request
 import okhttp3.Response
 import okhttp3.ResponseBody.Companion.toResponseBody
 import okhttp3.HttpUrl.Companion.toHttpUrl
-import java.net.Proxy
 import java.net.SocketTimeoutException
 import java.nio.charset.Charset
 import java.util.concurrent.TimeUnit
@@ -265,6 +259,33 @@ object Regression {
             return if (t is java.lang.reflect.InvocationTargetException) t.targetException else t
         }
         throw AssertionError("expected an exception")
+    }
+
+    /**
+     * 读扩展源码文本，用于盯源码结构的用例。
+     *
+     * 路径优先取 -Dlmh.src；没传就从工作目录向上找「src/main/kotlin/.../LaiManHua.kt」，
+     * 保证 run.ps1 与 run.sh（CI 走后者）行为一致，不依赖谁记得加参数。
+     */
+    private fun sourceText(): String {
+        val explicit = System.getProperty("lmh.src")
+        val rel = java.io.File(
+            "src/main/kotlin/eu/kanade/tachiyomi/extension/zh/laimanhua/LaiManHua.kt",
+        )
+        val src = if (explicit != null) {
+            java.io.File(explicit)
+        } else {
+            var dir = java.io.File(".").absoluteFile
+            var found: java.io.File? = null
+            while (dir != null) {
+                val candidate = java.io.File(dir, rel.path)
+                if (candidate.isFile) { found = candidate; break }
+                dir = dir.parentFile
+            }
+            found
+        }
+        require(src != null && src.isFile) { "找不到源码文件 LaiManHua.kt" }
+        return src.readText(Charsets.UTF_8)
     }
 
     @JvmStatic
@@ -736,69 +757,24 @@ object Regression {
             // \u518d\u53e0\u4e00\u5c42\u4f1a\u628a\u5355\u5f20\u56fe\u7247\u653e\u5927\u5230 6 \u6b21\u8bf7\u6c42
             require(attempts == 1 && resp.code == 503) { "attempts=$attempts code=${resp.code}" }
         }
-        check("client bypasses http proxy by default") {
+        check("client does not override proxy settings") {
+            // 回归最初设计：插件不碰代理，完整继承 Mihon 客户端的代理设置。
+            // 这里断言「没有显式指定 NO_PROXY」——OkHttp 里没设置过 proxy 时为 null。
             val h = Harness()
-            require(h.client.proxy === Proxy.NO_PROXY) { "proxy=${h.client.proxy}" }
+            require(h.client.proxy == null) {
+                "插件不应固定代理策略，proxy=${h.client.proxy}"
+            }
+            val src = sourceText()
+            require(!src.contains("Proxy.NO_PROXY")) { "仍残留 Proxy.NO_PROXY" }
+            require(!src.contains("DirectNetworkInterceptor")) { "仍残留直连拦截器" }
+            require(!src.contains("VPN 下无法建立直连")) { "仍残留 VPN 强制报错文案" }
         }
-        check("direct route falls back when unavailable") {
-            val cls = Class.forName(
-                "eu.kanade.tachiyomi.extension.zh.laimanhua.LaiManHua\$DirectNetworkInterceptor",
-            )
-            val ctor = cls.declaredConstructors.first { it.parameterCount == 1 }
-            ctor.isAccessible = true
-            val interceptor = ctor.newInstance(Harness().client) as Interceptor
-            val req = Request.Builder().url("https://www.laimanhua88.com/kanmanhua/").build()
-            val seen = mutableListOf<String>()
-            val resp = interceptor.intercept(
-                FakeChain(req) { r ->
-                    seen.add(r.url.toString())
-                    response(r, "ok", 200)
-                },
-            )
-            require(resp.isSuccessful) { "code=${resp.code}" }
-            require(seen == listOf(req.url.toString())) { "seen=$seen" }
-        }
-        check("VPN without underlying direct network fails without proxy fallback") {
-            val vpn = object : Network() {}
-            val cm = object : ConnectivityManager() {
-                override val activeNetwork: Network = vpn
-                override val allNetworks: Array<Network> = arrayOf(vpn)
-                override fun getNetworkCapabilities(network: Network): NetworkCapabilities =
-                    NetworkCapabilities(
-                        setOf(NetworkCapabilities.NET_CAPABILITY_INTERNET),
-                        setOf(NetworkCapabilities.TRANSPORT_VPN),
-                    )
-            }
-            val context = object : Context() {
-                override fun getSystemService(name: String): Any? = cm
-            }
-            val baseClient = okhttp3.OkHttpClient.Builder().addInterceptor(object : Interceptor {
-                private val appContext: Context = context
-                override fun intercept(chain: Interceptor.Chain): Response = chain.proceed(chain.request())
-            }).build()
-            val cls = Class.forName(
-                "eu.kanade.tachiyomi.extension.zh.laimanhua.LaiManHua\$DirectNetworkInterceptor",
-            )
-            val ctor = cls.declaredConstructors.first { it.parameterCount == 1 }
-            ctor.isAccessible = true
-            val interceptor = ctor.newInstance(baseClient) as Interceptor
-            val req = Request.Builder().url("https://www.laimanhua88.com/kanmanhua/zaixian_hit.html").build()
-            var proceeded = 0
-            val oldSdk = Build.VERSION.SDK_INT
-            try {
-                Build.VERSION.SDK_INT = 34
-                val error = thrown {
-                    interceptor.intercept(FakeChain(req) { r ->
-                        proceeded++
-                        response(r, "unexpected fallback")
-                    })
-                }
-                require(error is java.io.IOException && error.message.orEmpty().contains("VPN 下无法建立直连") && proceeded == 0) {
-                    "error=$error proceeded=$proceeded"
-                }
-            } finally {
-                Build.VERSION.SDK_INT = oldSdk
-            }
+        check("client keeps referer and retry interceptors") {
+            val h = Harness()
+            val names = h.client.interceptors.map { it.javaClass.simpleName }
+            require(names.contains("RefererInterceptor")) { "缺少 Referer 拦截器：$names" }
+            require(names.contains("RetryInterceptor")) { "缺少重试拦截器：$names" }
+            require(names.contains("ImageHostFallbackInterceptor")) { "缺少图片主机切换：$names" }
         }
         check("image host fallback switches on 404") {
             val hosts = listOf("https://img-a.example", "https://img-b.example")
@@ -1054,42 +1030,21 @@ object Regression {
             }
         }
 
-        check("direct client eviction uses last-used order, not map iteration") {
-            // ConcurrentHashMap 的迭代顺序不保证访问序，拿 keys.firstOrNull 淘汰等于
-            // 随机丢连接池。这条用例直接盯源码结构：必须存在按最后使用序号挑选牺牲者的
-            // 逻辑，且不能再出现无序遍历 keys 后直接删除的写法。
-            // 源码路径优先取 -Dlmh.src；没传就按「回归目录/../../src」推，
-            // 保证 run.ps1 与 run.sh（CI 走后者）行为一致，不依赖谁记得加参数。
-            val explicit = System.getProperty("lmh.src")
-            val src = if (explicit != null) {
-                java.io.File(explicit)
-            } else {
-                val rel = java.io.File(
-                    "src/main/kotlin/eu/kanade/tachiyomi/extension/zh/laimanhua/LaiManHua.kt",
-                )
-                var dir = java.io.File(".").absoluteFile
-                var found: java.io.File? = null
-                while (dir != null) {
-                    val candidate = java.io.File(dir, rel.path)
-                    if (candidate.isFile) { found = candidate; break }
-                    dir = dir.parentFile
-                }
-                found
-            }
-            require(src != null && src.isFile) { "找不到源码文件 LaiManHua.kt" }
-            val text = src.readText(Charsets.UTF_8)
-            require(text.contains("evictLeastRecentlyUsed")) {
-                "缺少按使用顺序淘汰的方法"
-            }
-            require(text.contains("minByOrNull { it.value }")) {
-                "淘汰未按最后使用序号挑选牺牲者"
-            }
-            require(!text.contains("val oldest = clients.keys.firstOrNull")) {
-                "仍残留无序淘汰写法：clients.keys.firstOrNull"
-            }
-            // touch() 必须在命中缓存和新建 client 两处都调用，否则「最后使用」不更新。
-            require(Regex("touch\\(direct\\)").findAll(text).count() >= 3) {
-                "touch() 调用点不足，最后使用时间可能不更新"
+        check("source keeps no leftover direct-network plumbing") {
+            // 1.4.85 删掉了整套直连/VPN 逻辑，这里盯源码结构防止半删残留：
+            // 只要还有 DirectNetwork*、Proxy.NO_PROXY 或 VPN 报错文案，就说明删漏了。
+            val text = sourceText()
+            listOf(
+                "DirectNetworkInterceptor",
+                "DirectNetworkRouter",
+                "DirectNetworkDns",
+                "DirectRoute",
+                "Proxy.NO_PROXY",
+                "ConnectivityManager",
+                "NetworkCapabilities",
+                "VPN 下无法建立直连",
+            ).forEach { marker ->
+                require(!text.contains(marker)) { "源码仍残留直连/VPN 代码：$marker" }
             }
         }
 

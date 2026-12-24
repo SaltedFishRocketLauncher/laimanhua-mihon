@@ -1,10 +1,5 @@
 package eu.kanade.tachiyomi.extension.zh.laimanhua
 
-import android.content.Context
-import android.net.ConnectivityManager
-import android.net.Network
-import android.net.NetworkCapabilities
-import android.os.Build
 import android.util.Base64
 import eu.kanade.tachiyomi.network.GET
 import eu.kanade.tachiyomi.source.SourceFactory
@@ -32,7 +27,6 @@ import rx.Observable
 import java.io.IOException
 import java.net.Inet4Address
 import java.net.InetAddress
-import java.net.Proxy
 import java.net.SocketTimeoutException
 import java.nio.charset.Charset
 import java.util.concurrent.ConcurrentHashMap
@@ -106,12 +100,14 @@ class LaiManHua : HttpSource() {
 
     /**
      * 基础客户端：扩展的全部页面、章节和图片/下载请求都经由它发出。
-     * `.proxy(Proxy.NO_PROXY)` 让插件默认绕过系统/应用层 HTTP(S) 代理。
-     * VPN/TUN 代理不受 Proxy.NO_PROXY 影响，由 [DirectNetworkInterceptor] 尝试走底层直连网络。
+     *
+     * 不碰代理：插件不设置 `.proxy(...)`，完整继承 Mihon 的客户端设置，
+     * 系统/应用层 HTTP(S) 代理与 VPN/TUN 都由宿主和系统决定。
+     * 图源是 Cloudflare 托管站点，直连和代理都能访问，插件没有理由替用户选线路；
+     * 1.4.85 起移除了原先「固定绕过代理 + VPN 下直连失败就报错」那套逻辑。
      */
-    private val baseClient: OkHttpClient = super.client.newBuilder()
+    override val client: OkHttpClient = super.client.newBuilder()
         .dns(ipv4FirstDns)
-        .proxy(Proxy.NO_PROXY)
         .addInterceptor(
             RefererInterceptor(
                 siteHost,
@@ -129,9 +125,8 @@ class LaiManHua : HttpSource() {
                 rememberImageHost(host)
             },
         )
-        // 显式超时：源站 TTFB 实测可达 10s，默认 readTimeout 10s 会擦边失败；
-        // 代理环境下握手更慢，留出余量但不要无限等待。
-        // 冷启动（装好后第一次、或进程被回收后）还要额外付 DNS + TLS + VPN 探测的代价，
+        // 显式超时：源站 TTFB 实测可达 10s，默认 readTimeout 10s 会擦边失败。
+        // 冷启动（装好后第一次、或进程被回收后）还要额外付 DNS + TLS 的代价，
         // 由 RetryInterceptor 用 chain.withConnectTimeout 单独放宽，这里保持热路径口径不变。
         .connectTimeout(10, TimeUnit.SECONDS)
         .readTimeout(20, TimeUnit.SECONDS)
@@ -147,15 +142,6 @@ class LaiManHua : HttpSource() {
         // 代理常静默掐断空闲连接，导致「以为在复用，其实要重连」。
         // 30s 心跳保持连接活性，避免为已死连接付二次握手代价。
         .pingInterval(30, TimeUnit.SECONDS)
-        .build()
-
-    /**
-     * 对外的图源客户端：在基础客户端最后加一层直连网络路由。
-     * 放在最后是因为它只负责传输层，Referer/重试/图片主机切换仍由外层拦截器处理；
-     * 非 VPN 场景走原链路；VPN 下无法绑定底层网络则明确报错，不回退代理链路。
-     */
-    override val client: OkHttpClient = baseClient.newBuilder()
-        .addInterceptor(DirectNetworkInterceptor(baseClient))
         .build()
 
     private val gb18030: Charset = Charset.forName("GB18030")
@@ -1118,286 +1104,6 @@ class LaiManHua : HttpSource() {
     }
 
     /**
-     * 插件侧“直连优先”的传输层兜底。
-     *
-     * - 普通 HTTP/SOCKS 代理：已由 [baseClient] 的 `Proxy.NO_PROXY` 绕过；
-     * - VPN/TUN：检测到当前网络是 VPN 时，尝试找出一个可用的非 VPN 底层网络，
-     *   用该网络的 SocketFactory + DNS 单独执行请求；
-     * - VPN 下无法建立底层直连（VPN 未允许 bypass、系统限制）时，直接抛出明确错误，
-     *   不再回退到可能经过代理的默认链路；非 VPN 环境不受影响。
-     *
-     * 只有 VPN 应用调用过 `VpnService.Builder.allowBypass()`，系统才允许普通 App
-     * 绑定到其他网络；插件无法替 VPN 应用打开这个开关。
-     */
-    private data class DirectRoute(val vpnActive: Boolean, val client: OkHttpClient?)
-
-    private class DirectNetworkInterceptor(
-        private val baseClient: OkHttpClient,
-    ) : Interceptor {
-        @Volatile
-        private var disabledUntil = 0L
-
-        override fun intercept(chain: Interceptor.Chain): Response {
-            val request = chain.request()
-            val route = runCatching { DirectNetworkRouter.resolve(baseClient) }.getOrNull()
-                ?: return chain.proceed(request)
-            if (!route.vpnActive) return chain.proceed(request)
-            if (System.currentTimeMillis() < disabledUntil) {
-                throw vpnDirectError(null)
-            }
-            val direct = route.client ?: throw vpnDirectError(null)
-            // 直连是另一个 Call 对象，Mihon 取消下载时取消不到它，线程会一直占着
-            // 直到连接/读取超时。执行前先查一次取消状态，并给直连 client 设总时长上限
-            // （callTimeout），保证取消后最多再占用 30 秒而不是无限期。
-            if (runCatching { chain.call().isCanceled() }.getOrDefault(false)) {
-                throw IOException("Canceled", null)
-            }
-            return try {
-                direct.newCall(request).execute()
-            } catch (e: Exception) {
-                // 直连尝试失败（VPN 不允许 bypass、底层网络切换等）：冷却 30 秒并明确报错，不回退代理链路。
-                disabledUntil = System.currentTimeMillis() + DIRECT_RETRY_COOLDOWN_MS
-                throw vpnDirectError(e)
-            }
-        }
-
-        private fun vpnDirectError(cause: Throwable?): IOException = IOException(
-            "VPN 下无法建立直连：当前站点仅支持国内直连，请在 VPN/代理中允许 Mihon 绕过 VPN，或关闭 VPN 后重试",
-            cause,
-        )
-
-        companion object {
-            private const val DIRECT_RETRY_COOLDOWN_MS = 30_000L
-        }
-    }
-
-    /**
-     * 寻找并缓存“非 VPN 底层网络”的直连 client。
-     * 不依赖 Mihon 私有 API：Context 优先从全局客户端的拦截器字段中取，
-     * 取不到时再尝试 Android 的 ActivityThread 入口，全部失败则返回 null。
-     */
-    private object DirectNetworkRouter {
-        private const val MAX_CLIENTS = 4
-
-        /**
-         * 反射拿不到 Context 时的重试冷却：VPN 接管/恢复会改变结果，不能一次失败就永久放弃。
-         * 原值 60s 太长——冷启动第一次探测失败后，用户要干等一分钟才会重试，
-         * 表现为「第一次进去很慢/超时，第二次才好」。15s 足够避开每请求白扫，又不至于卡死。
-         */
-        private const val CONTEXT_RETRY_COOLDOWN_MS = 15_000L
-
-        @Volatile
-        private var appContext: Context? = null
-
-        @Volatile
-        private var contextResolved = false
-
-        /** 反射找不到 Context 时的重试冷却，避免每个请求都白扫一遍拦截器。 */
-        @Volatile
-        private var nextContextAttemptAt = 0L
-
-        private val clients = ConcurrentHashMap<Network, OkHttpClient>()
-
-        /** 每个直连 client 的最后使用序号（自增计数器，等价于「最后使用时刻」且不受系统时钟回拨影响） */
-        private val clientLastUsed = ConcurrentHashMap<Network, Long>()
-
-        private val useCounter = java.util.concurrent.atomic.AtomicLong()
-
-        private fun touch(network: Network) {
-            clientLastUsed[network] = useCounter.incrementAndGet()
-        }
-
-        /**
-         * 淘汰最久未使用的直连 client。
-         *
-         * 不能拿 `clients.keys.firstOrNull`：ConcurrentHashMap 的迭代顺序既不保证插入序
-         * 也不保证访问序，等于随机丢一个连接池，正在下载的章节会被顺手清掉。
-         * 按最后使用序号淘汰，命中率最高。
-         *
-         * @return 是否真的移除了一个 client（没有可淘汰对象时返回 false）
-         */
-        private fun evictLeastRecentlyUsed(exclude: Network): OkHttpClient? {
-            val victim = clientLastUsed.entries
-                .asSequence()
-                .filter { it.key != exclude }
-                .minByOrNull { it.value }
-                ?.key
-                ?: clients.keys.firstOrNull { it != exclude }
-                ?: return null
-            // 先摘 clients 再摘 clientLastUsed：反过来时，两条语句之间若有人 touch(victim)
-            // 会把已淘汰的键写回 clientLastUsed，留下「有记录、无 client」的僵尸键，
-            // 下次淘汰选中它时 clients.remove 返回 null、容量没降。
-            val removed = clients.remove(victim)
-            clientLastUsed.remove(victim)
-            return removed
-        }
-
-        @Suppress("DEPRECATION")
-        fun resolve(baseClient: OkHttpClient): DirectRoute {
-            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M) return DirectRoute(false, null)
-            val context = resolveContext(baseClient) ?: return DirectRoute(false, null)
-            val cm = connectivityManager(context) ?: return DirectRoute(false, null)
-            val active = cm.activeNetwork ?: return DirectRoute(false, null)
-            val activeCaps = cm.getNetworkCapabilities(active) ?: return DirectRoute(false, null)
-
-            // 只有当前流量确实被 VPN 接管时才尝试底层网络；否则默认链路本身就是直连。
-            val activeIsVpn = activeCaps.hasTransport(NetworkCapabilities.TRANSPORT_VPN) ||
-                !activeCaps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
-            if (!activeIsVpn) return DirectRoute(false, null)
-
-            val direct = runCatching {
-                cm.allNetworks
-                    .asSequence()
-                    .filter { it != active }
-                    .mapNotNull { network ->
-                        val caps = cm.getNetworkCapabilities(network) ?: return@mapNotNull null
-                        if (!caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)) {
-                            return@mapNotNull null
-                        }
-                        if (!caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)) {
-                            return@mapNotNull null
-                        }
-                        if (caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) {
-                            return@mapNotNull null
-                        }
-                        network to caps
-                    }
-                    .sortedWith(
-                        compareByDescending<Pair<Network, NetworkCapabilities>> {
-                            it.second.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
-                        }.thenBy { transportRank(it.second) },
-                    )
-                    .firstOrNull()
-                    ?.first
-            }.getOrNull() ?: return DirectRoute(true, null)
-
-            clients[direct]?.let {
-                touch(direct)
-                return DirectRoute(true, it)
-            }
-            synchronized(this) {
-                clients[direct]?.let {
-                    touch(direct)
-                    return DirectRoute(true, it)
-                }
-                val directClient = runCatching {
-                    val builder = baseClient.newBuilder()
-                    // 直连 client 只负责传输层；外层拦截器已经处理 Referer/重试/图片主机切换。
-                    builder.interceptors().clear()
-                    builder.socketFactory(direct.socketFactory)
-                        .dns(DirectNetworkDns(direct))
-                        .proxy(Proxy.NO_PROXY)
-                        .connectionPool(ConnectionPool(8, 5, TimeUnit.MINUTES))
-                        // 直连 client 由 baseClient.newBuilder() 继承来，默认会带上
-                        // 30 秒心跳。直连池最多 4 个、每个 8 条连接，全在心跳等于
-                        // 移动网络持续射频唤醒；这里显式关掉。
-                        .pingInterval(0, TimeUnit.SECONDS)
-                        // 兜底上限：外层取消传不进来，靠它保证线程最终释放。
-                        .callTimeout(30, TimeUnit.SECONDS)
-                        .build()
-                }.getOrNull() ?: return DirectRoute(true, null)
-
-                // 每次只新增一个 client，淘汰一个就够；没有可淘汰对象时 evict 返回 false。
-                val evicted = if (clients.size >= MAX_CLIENTS) {
-                    evictLeastRecentlyUsed(direct)
-                } else {
-                    null
-                }
-                clients[direct] = directClient
-                touch(direct)
-                // evictAll() 会关 socket 可能阻塞 I/O，放到锁外执行。
-                evicted?.connectionPool?.evictAll()
-                return DirectRoute(true, directClient)
-            }
-        }
-
-        private fun transportRank(caps: NetworkCapabilities): Int = when {
-            caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) -> 0
-            caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) -> 1
-            caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) -> 2
-            else -> 3
-        }
-
-        private fun resolveContext(baseClient: OkHttpClient): Context? {
-            appContext?.let { return it }
-            if (contextResolved) return null
-            if (System.currentTimeMillis() < nextContextAttemptAt) return null
-            synchronized(this) {
-                appContext?.let { return it }
-                if (contextResolved) return null
-                if (System.currentTimeMillis() < nextContextAttemptAt) return null
-
-                for (interceptor in baseClient.interceptors) {
-                    val found = findContext(interceptor)
-                    if (found != null) {
-                        appContext = applicationContext(found)
-                        break
-                    }
-                }
-                if (appContext == null) {
-                    appContext = runCatching {
-                        val app = Class.forName("android.app.ActivityThread")
-                            .getMethod("currentApplication")
-                            .invoke(null) as? Context
-                        app?.let { applicationContext(it) }
-                    }.getOrNull()
-                }
-                // 只有真正拿到 Context 才置位。以前无论成败都置 true，
-                // 首次反射失败后直连能力永久失效，只能重启进程。
-                if (appContext != null) {
-                    contextResolved = true
-                } else {
-                    nextContextAttemptAt = System.currentTimeMillis() + CONTEXT_RETRY_COOLDOWN_MS
-                }
-            }
-            return appContext
-        }
-
-        /**
-         * extensions-lib 自带一个精简的 android.content.Context 占位类，Gradle 编译时
-         * 会遮住 Android SDK 里的真实 Context，因此不能用 kotlin 直接调用它的方法；
-         * 运行时对象是真实 Application/Context，用反射调用即可。
-         */
-        private fun connectivityManager(context: Context): ConnectivityManager? = runCatching {
-            val service = context.javaClass
-                .getMethod("getSystemService", String::class.java)
-                .invoke(context, "connectivity")
-            service as? ConnectivityManager
-        }.getOrNull()
-
-        private fun applicationContext(context: Context): Context = runCatching {
-            context.javaClass
-                .getMethod("getApplicationContext")
-                .invoke(context) as? Context
-        }.getOrNull() ?: context
-
-        private fun findContext(target: Any): Context? {
-            var cls: Class<*>? = target.javaClass
-            while (cls != null && cls != Any::class.java) {
-                for (field in cls.declaredFields) {
-                    if (!Context::class.java.isAssignableFrom(field.type)) continue
-                    try {
-                        field.isAccessible = true
-                        val value = field.get(target) as? Context
-                        if (value != null) return value
-                    } catch (_: Throwable) {
-                        // try next field / superclass
-                    }
-                }
-                cls = cls.superclass
-            }
-            return null
-        }
-    }
-
-    /** 使用指定底层网络自己的 DNS，避免 VPN 的 fake-IP / 劫持 DNS 干扰。 */
-    private class DirectNetworkDns(private val network: Network) : Dns {
-        override fun lookup(hostname: String): List<InetAddress> =
-            network.getAllByName(hostname).toList()
-                .sortedBy { if (it is Inet4Address) 0 else 1 }
-    }
-
-    /**
      * 为图片/封面 CDN 请求补 Referer。
      *
      * 站点图片和封面都校验 Referer，缺失会 403/404。Referer 与站点域名绑定，
@@ -1507,7 +1213,7 @@ class LaiManHua : HttpSource() {
      */
     private class RetryInterceptor(private val siteHost: String) : Interceptor {
         /**
-         * 进程启动后的第一次页面请求要额外付 DNS 解析、TLS 握手、VPN/直连探测的代价，
+         * 进程启动后的第一次页面请求要额外付 DNS 解析、TLS 握手的代价，
          * 热路径的 10s connectTimeout 在冷启动时会擦边失败，表现为「装好第一次超时」。
          * 这里只给第一次请求放宽，之后立刻回到正常口径，不拖慢日常使用。
          */

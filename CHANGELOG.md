@@ -1,5 +1,13 @@
 # 变更记录
 
+## 1.4.85
+
+- **移除全部代理/VPN 干预，回归最初设计**：插件不再设置 `.proxy(Proxy.NO_PROXY)`，`DirectNetworkInterceptor`、`DirectNetworkRouter`、`DirectNetworkDns`、`DirectRoute` 整套直连逻辑（约 280 行）一并删除，`android.content.Context` / `ConnectivityManager` / `NetworkCapabilities` / `Build` 相关 import 与反射取 Context 的代码同步移除。图源客户端的代理行为现在完全跟随 Mihon 与系统设置。
+- **删除「VPN 下直连失败就报错」**：1.4.72 引入、同日被改成的「找不到非 VPN 底层网络就抛 `VPN 下无法建立直连：当前站点仅支持国内直连`、不回退代理链路」已移除。该设计基于一个**未被验证的假设**——「本站仅支持国内直连」。实测（2026-12-24）海外出口 188.253.5.109 访问站点首页返回 HTTP 200、耗时 0.67s，假设不成立。
+- **代理反而更快**：同一站点首页直连/代理交替测 5 组，直连 3.35 / 3.32 / 1.43 / 3.27 / 3.38s，代理 0.73 / 0.70 / 0.69 / 0.66 / 0.76s；详情页代理 0.79 / 0.50 / 0.58 / 0.56s，直连 1.10 / 2.23 / 1.13 / 0.68s。原先强制绕开代理，等于把最快的那条路主动关掉。
+- **保留的部分**：`ipv4FirstDns`（IPv4 优先，防移动网络 IPv6 路由不通长时间转圈）、`RefererInterceptor`、`RetryInterceptor`（含 1.4.84 的冷启动放宽与耗时明细）、`ImageHostFallbackInterceptor`、连接池/并发/心跳设置全部不变。
+- 回归 63 → 62 项：删除「client bypasses http proxy by default」「direct route falls back when unavailable」「VPN without underlying direct network fails without proxy fallback」「direct client eviction uses last-used order」四条针对已删代码的用例，新增「client does not override proxy settings」「client keeps referer and retry interceptors」「source keeps no leftover direct-network plumbing」三条。两条新用例做过变异验证：把 `Proxy.NO_PROXY` 加回去后「不覆盖代理设置」与「无残留直连代码」同时失败；删掉 `RetryInterceptor` 后「拦截器保留」失败；还原后回到 62/62。
+
 ## 1.4.84
 
 - **冷启动首次请求放宽超时**：装好插件后第一次打开（或进程被系统回收后重新进入）要额外付 DNS 解析、TLS 握手、VPN/直连探测的代价，热路径的 `connectTimeout(10s)` / `readTimeout(20s)` 在冷启动时会擦边失败，叠加 `RetryInterceptor` 的一次超时重试后，用户看到的是「等 40 秒然后报超时」。现由 `RetryInterceptor` 用 `chain.withConnectTimeout` / `withReadTimeout` 只对**进程内第一次页面 GET** 放宽到 30 秒，之后立刻回到正常口径，不拖慢日常使用。
