@@ -1068,6 +1068,93 @@ object Regression {
             require(p.mangas.size == 2) { "跨榜去重失败，size=${p.mangas.size}" }
         }
 
+        // ---- 本轮审计修复的回归守卫 ---------------------------------------------
+
+        check("h1 with empty text still falls back to document title") {
+            // h1 存在但文本为空（<h1><img></h1>）时，旧写法 ?: 拿到空串而非 null，
+            // document.title() 回退永远走不到，整页误报「站点改版」。
+            val h = Harness()
+            val r = Request.Builder().url("https://www.laimanhua88.com/kanmanhua/1/").build()
+            val html = "<html><head><title>Foo漫画,Test,Comic</title></head>" +
+                "<body><h1><img src=\"a.jpg\"></h1></body></html>"
+            val d = h.detailsParse(response(r, html))
+            require(d.title == "Foo") { "title=[${d.title}]，空 h1 未回退到 <title>" }
+        }
+
+        check("unfinished status is not read as completed") {
+            // 「未完结」同时含「完结」，肯定式排在前面会被判成 COMPLETED。
+            val h = Harness()
+            val r = Request.Builder().url("https://www.laimanhua88.com/kanmanhua/1/").build()
+            fun st(word: String): Int {
+                val html = "<html><head><meta property=\"og:title\" content=\"T\">" +
+                    "<meta property=\"og:novel:status\" content=\"$word\"></head><body></body></html>"
+                return h.detailsParse(response(r, html)).status
+            }
+            require(st("未完结") == SManga.ONGOING) { "未完结 -> ${st("未完结")}" }
+            require(st("连载中") == SManga.ONGOING) { "连载中 -> ${st("连载中")}" }
+            require(st("已完结") == SManga.COMPLETED) { "已完结 -> ${st("已完结")}" }
+            require(st("已完本") == SManga.COMPLETED) { "已完本 -> ${st("已完本")}" }
+        }
+
+        check("description has no blank or leading newline") {
+            val h = Harness()
+            val r = Request.Builder().url("https://www.laimanhua88.com/kanmanhua/1/").build()
+            // 有描述 + 有时间：旧写法会多出一个空行
+            val withDesc = "<html><head><meta property=\"og:title\" content=\"T\">" +
+                "<meta property=\"og:description\" content=\"D\">" +
+                "<meta property=\"og:novel:update_time\" content=\"2026-01-02 03:04\">" +
+                "</head><body></body></html>"
+            val d1 = h.detailsParse(response(r, withDesc)).description!!
+            require(!d1.contains("\n\n")) { "出现空行: ${d1.replace("\n", "\\n")}" }
+            require(d1.startsWith("D")) { "描述被前置内容污染: $d1" }
+            // 无描述 + 有时间：旧写法会留下前导换行
+            val noDesc = "<html><head><meta property=\"og:title\" content=\"T\">" +
+                "<meta property=\"og:novel:update_time\" content=\"2026-01-02 03:04\">" +
+                "</head><body></body></html>"
+            val d2 = h.detailsParse(response(r, noDesc)).description!!
+            require(!d2.startsWith("\n")) { "前导换行: ${d2.replace("\n", "\\n")}" }
+        }
+
+        check("chapter page really goes through the cache path") {
+            // 守卫「fetchPageList 覆写」本身：旧实现没覆写，章节页绕过 fetchHtml，
+            // htmlTtl 的章节页分支永远拿不到章节 URL，4 小时缓存形同虚设。
+            val src = sourceText()
+            require(src.contains("override fun fetchPageList")) {
+                "未覆写 fetchPageList，章节页不会经过 fetchHtml，章节缓存失效"
+            }
+            // 覆写必须真的调用 fetchHtml，否则等于只是换了个入口名。
+            val fn = Regex("""override fun fetchPageList[\s\S]*?\n    \}""").find(src)
+                ?.value ?: error("找不到 fetchPageList")
+            require(fn.contains("fetchHtml(url)")) {
+                "fetchPageList 未经过 fetchHtml，章节页缓存仍然无效"
+            }
+        }
+
+        check("image host probe records the host that actually answered") {
+            // 探测请求走完整拦截器链：A 返回 404 时拦截器会换到 B 并记下 B，
+            // 旧代码随后用循环变量 host(A) 覆盖，导致之后 10 分钟全走坏主机。
+            val src = sourceText()
+            require(src.contains("resp.request.url.host")) {
+                "探测成功时未以响应实际主机为准，会把失败主机记回缓存"
+            }
+        }
+
+        check("referer removal and write share one lock") {
+            // 旧实现：快照在锁内、remove/put 在锁外，
+            // 并发时会把刚登记的活映射删掉，导致旧章图片拿到新章 Referer。
+            val src = sourceText()
+            val body = Regex("""private fun rememberReferers[\s\S]*?\n    \}""").find(src)
+                ?.value ?: error("找不到 rememberReferers")
+            val lockBody = Regex("""synchronized\(refererLock\)\s*\{[\s\S]*?\n        \}""").find(body)
+                ?.value ?: error("找不到 synchronized(refererLock) 块")
+            require(lockBody.contains("imageReferers.remove(")) {
+                "imageReferers.remove 仍在锁外，存在 check-then-act 竞态"
+            }
+            require(lockBody.contains("imageReferers[key] = chapterUrl")) {
+                "imageReferers 写入仍在锁外，存在 check-then-act 竞态"
+            }
+        }
+
         println("RESULT passed=$passed failed=$failed total=${passed + failed}")
         if (failed > 0) kotlin.system.exitProcess(1)
     }

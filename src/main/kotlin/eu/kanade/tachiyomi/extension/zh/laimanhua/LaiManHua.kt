@@ -14,7 +14,6 @@ import okhttp3.ConnectionPool
 import okhttp3.Dispatcher
 import okhttp3.Dns
 import okhttp3.Headers
-import okhttp3.HttpUrl
 import okhttp3.Interceptor
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -267,8 +266,12 @@ class LaiManHua : HttpSource() {
         fun info(label: String): String = extractInfoValue(document, label)
 
         // 旧模板有 og:title/og:novel:*；新模板只有 h1 + div.info，必须回退。
+        // 必须用 ifBlank 而不是 ?:：h1 存在但文本为空（<h1><img></h1>、&nbsp;）时
+        // ?: 拿到的是空串而非 null，document.title() 这条回退永远走不到，
+        // 整页会误报「站点改版」。
         val domTitle = document.selectFirst("h1")?.text()?.trim()
-            ?: document.title().substringBefore("漫画,").trim()
+            .orEmpty()
+            .ifBlank { document.title().substringBefore("漫画,").trim() }
         val parsedTitle = meta("og:title").ifBlank { domTitle }
         if (parsedTitle.isBlank()) {
             throw SiteChangedException("详情页缺少标题", url)
@@ -299,21 +302,22 @@ class LaiManHua : HttpSource() {
             author = normalizeList(authorValue)
             thumbnail_url = normalizeThumb(thumb)
             genre = normalizeList(genreValue)
+            // 否定式必须排在肯定式前面：「未完结」同时含「完结」，
+            // 按原顺序会被判成 COMPLETED，书架显示已完结。
             status = when {
-                rawStatus.contains("完结") || rawStatus.contains("完本") -> SManga.COMPLETED
+                rawStatus.contains("未") && (rawStatus.contains("完") || rawStatus.contains("完结")) ->
+                    SManga.ONGOING
                 rawStatus.contains("连载") || rawStatus.contains("未完") -> SManga.ONGOING
+                rawStatus.contains("完结") || rawStatus.contains("完本") -> SManga.COMPLETED
                 else -> SManga.UNKNOWN
             }
-            description = buildString {
-                append(desc)
-                val joinTime = normalizeTime(info("加入时间"))
-                val updateTime = normalizeTime(updateTimeRaw)
-                if (joinTime.isNotEmpty() || updateTime.isNotEmpty()) {
-                    if (desc.isNotEmpty()) append("\n")
-                    if (updateTime.isNotEmpty()) append("\n更新时间：$updateTime")
-                    if (joinTime.isNotEmpty()) append("\n加入时间：$joinTime")
-                }
-            }
+            // 按行拼接，不是逐段 append("\n..."):
+            // 后者的第一行在 desc 为空时会留下前导换行，desc 非空时又会多出空行。
+            description = listOfNotNull(
+                desc.ifBlank { null },
+                normalizeTime(updateTimeRaw).takeIf { it.isNotEmpty() }?.let { "更新时间：$it" },
+                normalizeTime(info("加入时间")).takeIf { it.isNotEmpty() }?.let { "加入时间：$it" },
+            ).joinToString("\n")
             initialized = true
         }
     }
@@ -421,9 +425,24 @@ class LaiManHua : HttpSource() {
     override fun pageListRequest(chapter: SChapter): Request =
         GET(baseUrl + chapter.url, headers)
 
-    override fun pageListParse(response: Response): List<Page> {
-        val chapterUrl = response.request.url.toString()
-        val document = parseBody(response)
+    /**
+     * 章节页也走 fetchHtml：图片清单在章节发布后就固定，按 4 小时缓存后
+     * 重看同一章不必再下载。
+     *
+     * 必须覆写 fetchPageList 才能生效——默认实现直接用 pageListParse(response)，
+     * 绕过了 fetchHtml，导致 htmlTtl 里的章节页分支永远拿不到章节 URL
+     * （此前就是这样：注释写着缓存 4 小时，实际每次重看都在重新下载）。
+     */
+    override fun fetchPageList(chapter: SChapter): Observable<List<Page>> =
+        Observable.fromCallable {
+            val url = baseUrl + chapter.url
+            parsePageList(Jsoup.parse(fetchHtml(url), url), url)
+        }
+
+    override fun pageListParse(response: Response): List<Page> =
+        parsePageList(parseBody(response), response.request.url.toString())
+
+    private fun parsePageList(document: Document, chapterUrl: String): List<Page> {
         val payload = extractPicTree(document, chapterUrl)
 
         // 三层降级：明文含路径 -> Base64 解码 -> 正则从混淆串里提取路径
@@ -507,10 +526,13 @@ class LaiManHua : HttpSource() {
             // 只摘「已经没有任何存活章节还持有」的键：
             // 同一路径可能被相邻章节重复登记，直接按 dropped 删除会把活映射一起抹掉。
             val live = refererPaths.values.flatten().toHashSet()
-            removed.filter { it !in live }
+            val dropped = removed.filter { it !in live }
+            // 删除与写入必须和上面的快照在同一把锁内完成：
+            // 否则另一线程在快照之后、remove 之前登记的映射会被这次 remove 抹掉，
+            // 查表落空后退回 lastChapterUrl → 旧章图片拿到新章 Referer → 403/415 裂图。
+            for (key in dropped) imageReferers.remove(key)
+            for (key in entries) imageReferers[key] = chapterUrl
         }
-        for (key in dropped) imageReferers.remove(key)
-        for (key in entries) imageReferers[key] = chapterUrl
     }
 
     /**
@@ -551,8 +573,16 @@ class LaiManHua : HttpSource() {
                         .build()
                     client.newCall(req).execute().use { resp ->
                         if (resp.isSuccessful) {
-                            rememberImageHost(host)
-                            return host
+                            // 不能记循环变量 host：这条请求走完整拦截器链，
+                            // ImageHostFallbackInterceptor 在 403/404 时会换到另一台并
+                            // 回调 onSuccess 记下真正可用的那台；此处再记 host 会把
+                            // 刚失败的主机覆盖回去，导致之后 10 分钟全走坏主机。
+                            // 以响应实际来自的主机为准。
+                            val answered = IMAGE_HOSTS.firstOrNull {
+                                it.toHttpUrl().host == resp.request.url.host
+                            } ?: host
+                            rememberImageHost(answered)
+                            return answered
                         }
                     }
                 } catch (_: IOException) {
@@ -1256,7 +1286,8 @@ class LaiManHua : HttpSource() {
                         return result
                     } catch (e: SocketTimeoutException) {
                         recordTiming(req, started, cold, "timeout")
-                        if (!isPage) throw e
+                        // 此处 isPage 必为 true（上面已对 !isPage 提前 return），
+                        // 原 if (!isPage) throw e 是永不执行的分支。
                         if (timeoutRetries >= PAGE_TIMEOUT_RETRIES) {
                             throw SocketTimeoutException(
                                 "站点页面直连超时（${req.url}）：已重试一次，请确认当前网络能直连原站。" +
