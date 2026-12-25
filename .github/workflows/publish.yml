@@ -49,7 +49,11 @@ jobs:
         run: |
           set -e
           echo "---- 探测源站结构（提前发现改版）----"
+          # FAIL=1：页面拿到了但结构标记缺失 -> 站点改版
+          # NET=1 ：页面根本没拿到 -> 环境/网络问题，两者都要中止，但原因分开报，
+          #         否则排查时分不清"站点改版了"还是"runner 连不上境内站"。
           FAIL=0
+          NET=0
           check_page() {
             local NAME="$1" URL="$2" CODE BYTES MARK
             shift 2
@@ -59,9 +63,12 @@ jobs:
             [ -f /tmp/site.html ] || : > /tmp/site.html
             BYTES=$(wc -c < /tmp/site.html)
             echo "[$NAME] HTTP: $CODE bytes: $BYTES"
-            # 网络/站点整体不可达：视为环境抖动，不阻断构建（避免假阳性）
+            # fail-closed：拿不到页面就是失败。此前这里是 return 0 跳过，
+            # 而 GitHub runner（境外）访问源站恒返回 000，导致四个页面全部
+            # 跳过、却照样打印"源站结构校验通过"——校验从未真正生效过。
             if [ "$CODE" != "200" ]; then
-              echo "::warning::[$NAME] 返回 $CODE，跳过结构校验（可能为网络抖动或临时不可用）"
+              echo "::error::[$NAME] 无法访问源站（HTTP $CODE, $BYTES bytes）：$URL"
+              NET=1
               return 0
             fi
             for MARK in "$@"; do
@@ -83,11 +90,15 @@ jobs:
             'dmList' 'class="fl cover"' '/kanmanhua/[^"/]+/'
           check_page "榜单" "${BASE_URL}/kanmanhua/zaixian_hit.html" \
             'allTop' 'vtip'
+          if [ "$NET" -ne 0 ]; then
+            echo "::error::有页面无法访问，无法校验站点结构。若为 runner 网络问题，请检查源站是否对境外 IP 可达，勿据此认定站点改版。"
+            exit 1
+          fi
           if [ "$FAIL" -ne 0 ]; then
             echo "::error::源站结构校验失败，请人工确认 laimanhua88.com 是否改版"
             exit 1
           fi
-          echo "源站结构校验通过"
+          echo "源站结构校验通过（全部页面均已实际校验）"
 
       - name: Set up JDK 17
         # v1~v4 已被官方标记弃用，README 建议直接升到 v6。
