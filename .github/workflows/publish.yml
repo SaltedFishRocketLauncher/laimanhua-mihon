@@ -113,26 +113,35 @@ jobs:
           gradle-version: '8.2'
 
       # 固定 keystore：多次构建必须签名一致，否则 Mihon 拒绝覆盖安装。
-      # 优先级：Secrets > repo 分支已存档 > 首次生成（随后会存档到 repo 分支）
+      # keystore 只从 Secret 取。绝不回退到仓库里存档的副本，更不自动生成新的——
+      # 自动生成会让签名悄悄变掉，所有已安装用户都无法覆盖安装。
       - name: Prepare signing keystore
         env:
           KS_B64: ${{ secrets.KEYSTORE_BASE64 }}
+          KS_PASS: ${{ secrets.KEYSTORE_PASSWORD }}
         run: |
           set -e
-          if [ -n "$KS_B64" ]; then
-            echo "$KS_B64" | base64 -d > laimanhua.keystore
-            echo "使用 Secrets 中的 keystore"
-            exit 0
+          if [ -z "$KS_B64" ]; then
+            echo "FAIL: 缺少 Secret KEYSTORE_BASE64"
+            echo "签名材料必须由 Secret 提供；此处不自动生成，以免签名变更导致用户无法覆盖安装。"
+            exit 1
           fi
-          if git fetch origin "$REPO_BRANCH" --depth 1 2>/dev/null &&              git show "origin/$REPO_BRANCH:signing/laimanhua.keystore" > laimanhua.keystore 2>/dev/null &&              [ -s laimanhua.keystore ]; then
-            echo "复用 repo 分支已存档的 keystore"
-          else
-            rm -f laimanhua.keystore
-            keytool -genkeypair -v -keystore laimanhua.keystore -alias laimanhua -keyalg RSA -keysize 2048 -validity 10000 -storepass laimanhua -keypass laimanhua -dname "CN=LaiManHua, OU=Ext, O=LaiManHua, L=NA, ST=NA, C=CN"
-            echo "首次生成 keystore，将随索引存档到 repo 分支"
+          if [ -z "$KS_PASS" ]; then
+            echo "FAIL: 缺少 Secret KEYSTORE_PASSWORD"
+            exit 1
           fi
+          echo "$KS_B64" | base64 -d > laimanhua.keystore
+          test -s laimanhua.keystore
+          echo "OK: 已从 Secret 还原 keystore（$(wc -c < laimanhua.keystore) 字节）"
+          # 立即打印签名指纹，便于人工核对与历史版本一致
+          keytool -list -v -keystore laimanhua.keystore -storepass "$KS_PASS" \
+            | grep -i "SHA256:" | head -1
 
       - name: Build APK
+        env:
+          KEYSTORE_PATH: ${{ github.workspace }}/laimanhua.keystore
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
         run: |
           set -e
           gradle wrapper --gradle-version 8.2
@@ -146,6 +155,8 @@ jobs:
           exit $RC
 
       - name: Verify APK is a valid Mihon extension
+        env:
+          EXPECTED_SIGNER_SHA256: ${{ secrets.EXPECTED_SIGNER_SHA256 }}
         run: |
           set -e
           APK=$(find build/outputs/apk/release -name "*.apk" | head -1)
@@ -176,6 +187,26 @@ jobs:
             echo "WARN: 未检测到 mipmap 资源，图标可能仍为默认"
           fi
           grep -A2 -B2 "uses-feature" /tmp/mf.txt || true
+
+          echo "---- 关键校验：APK 签名指纹必须与历史版本一致 ----"
+          # 指纹对不上说明签名材料被换掉了：Mihon 会拒绝覆盖安装，
+          # 已安装用户必须卸载重装并丢失书签。这一步失败时绝不能放行发布。
+          APKSIGNER=$(find "$ANDROID_HOME/build-tools" -name apksigner | head -1)
+          ACTUAL=$("$APKSIGNER" verify --print-certs "$APK" \
+            | grep -i "SHA-256 digest" | head -1 \
+            | sed "s/.*: //" | tr "A-F" "a-f")
+          echo "实际签名 SHA256: $ACTUAL"
+          EXPECTED=$(echo "${EXPECTED_SIGNER_SHA256}" | tr "A-F" "a-f")
+          echo "期望签名 SHA256: $EXPECTED"
+          if [ -z "$EXPECTED" ]; then
+            echo "FAIL: 缺少 Secret EXPECTED_SIGNER_SHA256，无法校验签名一致性"
+            exit 1
+          fi
+          if [ "$ACTUAL" != "$EXPECTED" ]; then
+            echo "FAIL: 签名指纹不一致，用户将无法覆盖安装，已中止发布"
+            exit 1
+          fi
+          echo "OK: 签名指纹与历史版本一致"
 
       - name: Generate repo index
         run: |
@@ -210,8 +241,8 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -e
-          mkdir -p dist/signing
-          cp laimanhua.keystore dist/signing/laimanhua.keystore
+          # 绝不把 keystore 复制进发布目录：repo 分支是公开的，
+          # 私钥一旦进仓库就等于对所有能读仓库的人开放签名能力。
           cd dist
           git init -q
           git checkout -q -b "$REPO_BRANCH"

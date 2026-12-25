@@ -19,22 +19,35 @@ android {
     }
 
     signingConfigs {
-        // CI 中由 workflow 用 keytool 生成；本地构建请自备同名 keystore
+        // 签名材料不进仓库：keystore 由 CI 从 Secret KEYSTORE_BASE64 还原，
+        // 密码由 Secret KEYSTORE_PASSWORD / KEY_ALIAS 注入。
+        // 本地构建时同样通过环境变量提供，缺任何一个都跳过签名而不是用默认值兜底——
+        // 宁可构建失败，也不能悄悄签出一把新密钥（那会让所有已安装用户无法覆盖安装）。
         release {
-            storeFile file('laimanhua.keystore')
-            storePassword 'laimanhua'
-            keyAlias 'laimanhua'
-            keyPassword 'laimanhua'
+            def ksPath = System.getenv('KEYSTORE_PATH')
+            def ksPass = System.getenv('KEYSTORE_PASSWORD')
+            if (ksPath != null && ksPass != null) {
+                storeFile file(ksPath)
+                storePassword ksPass
+                keyAlias System.getenv('KEY_ALIAS') ?: 'laimanhua'
+                keyPassword System.getenv('KEY_PASSWORD') ?: ksPass
+            }
         }
     }
 
     buildTypes {
         release {
             minifyEnabled false
-            signingConfig signingConfigs.release
+            // 只有真的拿到 keystore 才挂签名；否则 assembleRelease 产出未签名包，
+            // CI 的校验步骤会明确失败，而不是静默发布一个签名不对的 APK。
+            if (System.getenv('KEYSTORE_PATH') != null) {
+                signingConfig signingConfigs.release
+            }
         }
         debug {
-            signingConfig signingConfigs.release
+            if (System.getenv('KEYSTORE_PATH') != null) {
+                signingConfig signingConfigs.release
+            }
         }
     }
 
