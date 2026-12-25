@@ -18,7 +18,6 @@ import json
 import os
 import re
 import shutil
-import struct
 import subprocess
 import zipfile
 
@@ -119,7 +118,7 @@ def main():
     ap.add_argument('--repo-base', required=True, help='仓库根 URL，如 https://host/repo')
     ap.add_argument('--store-name', default='LaiManHua')
     ap.add_argument('--badge', default='LMH')
-    ap.add_argument('--website', default='https://github.com/fanhongchang01-hub/laimanhua-mihon')
+    ap.add_argument('--website', default='https://github.com/SaltedFishRocketLauncher/laimanhua-mihon')
     ap.add_argument('--icon', default='', help='源图标 PNG 路径，会缩放为 256x256')
     ap.add_argument('--out', default='dist')
     args = ap.parse_args()
@@ -232,9 +231,9 @@ def main():
 
 # 1x1 透明 PNG，仅作占位
 PLACEHOLDER_PNG = bytes.fromhex(
-    '89504e470d0a1a0a0000000d494844520000000100000001080600000'
-    '01f15c4890000000d49444154789c6360000002000001e221bc33000'
-    '0000049454e44ae426082'.replace('\n', '')
+    '89504e470d0a1a0a0000000d49484452000000010000000108060000001f'
+    '15c4890000000b4944415478da636000020000050001e9fadcd800000000'
+    '49454e44ae426082'
 )
 
 if __name__ == '__main__':

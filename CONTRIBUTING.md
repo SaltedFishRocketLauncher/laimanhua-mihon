@@ -45,4 +45,11 @@ pwsh tools/regression/run.ps1 -JdkPath "C:\path\to\jdk" -KotlinJar "C:\path\to\k
 
 ## 发布
 
-push 到 `main` 即触发 `.github/workflows/publish.yml`：站点哨兵 → JVM 回归 → 构建 APK → 校验清单 → 生成 `index.pb` → 发布到 `repo` 分支。签名 keystore 优先用仓库 Secrets（`KEYSTORE_BASE64`），否则复用 `repo` 分支已存档的那份。
+push 到 `main` 即触发 `.github/workflows/publish.yml`：站点哨兵 → JVM 回归 → 构建 APK → 校验清单 → 生成 `index.pb` → 发布到 `repo` 分支。
+
+签名材料**只从仓库 Secrets 读取**（`KEYSTORE_BASE64` / `KEYSTORE_PASSWORD` / `KEY_ALIAS`），缺任何一个都直接失败，不存在任何回退：
+
+- 不回退到 `repo` 分支上存档的 keystore——那是公开仓库，私钥放进去等于对所有能读仓库的人开放签名能力。
+- 不自动 `keytool -genkeypair`——签名悄悄变掉会让所有已装用户无法覆盖安装，只能卸载重装并丢失书签。
+
+构建完成后工作流还会用 `EXPECTED_SIGNER_SHA256` 校验 APK 的实际签名指纹，对不上就中止发布。

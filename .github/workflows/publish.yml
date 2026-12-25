@@ -1,5 +1,12 @@
 name: Build & Publish Extension Repo
 
+# 并发保护：两次推送间隔短时会并行构建，各自 force push 到 repo 分支，
+# 后完成的覆盖先完成的（哪怕 versionCode 更小），用户侧表现为「收不到更新」。
+# 不取消进行中的构建，只排队，保证最终发布的是最新一次。
+concurrency:
+  group: publish-repo
+  cancel-in-progress: false
+
 on:
   push:
     branches: [ main ]
@@ -137,9 +144,15 @@ jobs:
           echo "$KS_B64" | base64 -d > laimanhua.keystore
           test -s laimanhua.keystore
           echo "OK: 已从 Secret 还原 keystore（$(wc -c < laimanhua.keystore) 字节）"
-          # 立即打印签名指纹，便于人工核对与历史版本一致
-          keytool -list -v -keystore laimanhua.keystore -storepass "$KS_PASS" \
-            | grep -i "SHA256:" | head -1
+          # 立即打印签名指纹，便于人工核对与历史版本一致。
+          # 不能直接管道给 grep|head：set -e 下管道退出码取最后一个命令，
+          # keytool 失败（密码错/文件坏）会被吞掉，错误推迟到 Gradle 阶段才暴露。
+          KT_OUT=$(keytool -list -v -keystore laimanhua.keystore -storepass "$KS_PASS" 2>&1) || {
+            echo "FAIL: keytool 无法读取 keystore（密码或文件有误）"
+            echo "$KT_OUT" | tail -5
+            exit 1
+          }
+          echo "$KT_OUT" | grep -i "SHA256:" | head -1
 
       - name: Build APK
         env:
@@ -150,7 +163,32 @@ jobs:
           set -e
           gradle wrapper --gradle-version 8.2
           VCODE=$(git rev-list --count HEAD)
+          # VCODE 为空或非数字时必须在构建前就失败：
+          # 空版本号会写进索引和 APK，用户端无法判断版本，且无法回退。
+          if ! echo "$VCODE" | grep -qE "^[0-9]+$"; then
+            echo "FAIL: VCODE 非法 [$VCODE]"
+            exit 1
+          fi
+          # 强制单调递增：rev-list --count 在 squash / rebase / 重跑旧 commit
+          # 时会变小，版本号一旦回退，Mihon 认为没有新版本，用户永远收不到更新。
+          # 取「提交数」与「已发布版本号+1」的较大者。
+          # checkout 只拉了当前分支，origin/${REPO_BRANCH} 不存在，必须走远端地址读。
+          # 读不到（首次发布 / 网络抖动）时退回 0，不影响主流程。
+          PUBLISHED=$(curl -fsSL --retry 2 --max-time 20 \
+            "https://raw.githubusercontent.com/${GITHUB_REPOSITORY}/${REPO_BRANCH}/index.min.json" \
+            2>/dev/null \
+            | python3 -c "import sys,json;print(json.load(sys.stdin)[0]['code'])" 2>/dev/null || echo 0)
+          case "$PUBLISHED" in
+            ''|*[!0-9]*) PUBLISHED=0 ;;
+          esac
+          if [ "$PUBLISHED" -ge "$VCODE" ]; then
+            echo "提交数未超过已发布版本（已发布 $PUBLISHED），顺延为 $((PUBLISHED + 1))"
+            VCODE=$((PUBLISHED + 1))
+          fi
           echo "VCODE=$VCODE"
+          # 必须写进 GITHUB_ENV：Shell 变量只在当前 step 内有效，
+          # 后面的发布步骤拿不到，会导致提交信息里版本号为空（实测 v 后面什么都没有）。
+          echo "VCODE=$VCODE" >> "$GITHUB_ENV"
           set +e
           ./gradlew assembleRelease --stacktrace \
             -PversionCode="$VCODE" -PversionName="1.4.${VCODE}" 2>&1 | tee build.log
@@ -164,7 +202,9 @@ jobs:
         run: |
           set -e
           APK=$(find build/outputs/apk/release -name "*.apk" | head -1)
-          AAPT=$(find "$ANDROID_HOME/build-tools" -name aapt2 | head -1)
+          # 按版本号排序取最新：head -1 是字典序，可能命中 preview 目录（没有 aapt2）。
+          AAPT=$(find "$ANDROID_HOME/build-tools" -maxdepth 2 -name aapt2 -type f | sort -V | tail -1)
+          [ -x "$AAPT" ] || { echo "FAIL: 找不到 aapt2（ANDROID_HOME=$ANDROID_HOME）"; exit 1; }
           echo "---- 关键校验：uses-feature tachiyomi.extension ----"
           "$AAPT" dump xmltree --file AndroidManifest.xml "$APK" > /tmp/mf.txt
           if grep -q "tachiyomi.extension" /tmp/mf.txt; then
@@ -195,15 +235,24 @@ jobs:
           echo "---- 关键校验：APK 签名指纹必须与历史版本一致 ----"
           # 指纹对不上说明签名材料被换掉了：Mihon 会拒绝覆盖安装，
           # 已安装用户必须卸载重装并丢失书签。这一步失败时绝不能放行发布。
-          APKSIGNER=$(find "$ANDROID_HOME/build-tools" -name apksigner | head -1)
+          APKSIGNER=$(find "$ANDROID_HOME/build-tools" -maxdepth 2 -name apksigner -type f | sort -V | tail -1)
+          [ -x "$APKSIGNER" ] || { echo "FAIL: 找不到 apksigner"; exit 1; }
           ACTUAL=$("$APKSIGNER" verify --print-certs "$APK" \
             | grep -i "SHA-256 digest" | head -1 \
             | sed "s/.*: //" | tr "A-F" "a-f")
           echo "实际签名 SHA256: $ACTUAL"
-          EXPECTED=$(echo "${EXPECTED_SIGNER_SHA256}" | tr "A-F" "a-f")
+          # 必须剔除冒号与空白后再比：keytool/apksigner 打印的是
+          # 「B7:55:D6:...」带冒号格式（95 字符），而 apksigner verify 取出的是
+          # 64 位裸十六进制。只做大小写转换会让长度永远不等，
+          # 把正确的密钥误判成「签名被换掉」并中断整次发布。
+          EXPECTED=$(echo "${EXPECTED_SIGNER_SHA256}" | tr -d ': \t\r\n' | tr 'A-F' 'a-f')
           echo "期望签名 SHA256: $EXPECTED"
           if [ -z "$EXPECTED" ]; then
             echo "FAIL: 缺少 Secret EXPECTED_SIGNER_SHA256，无法校验签名一致性"
+            exit 1
+          fi
+          if [ ${#EXPECTED} -ne 64 ]; then
+            echo "FAIL: EXPECTED_SIGNER_SHA256 归一化后长度 ${#EXPECTED} != 64，Secret 内容有误"
             exit 1
           fi
           if [ "$ACTUAL" != "$EXPECTED" ]; then
@@ -213,11 +262,25 @@ jobs:
           echo "OK: 签名指纹与历史版本一致"
 
       - name: Generate repo index
+        env:
+          # 传给 decode_pb.py 做 fail-closed 校验：只打印不判断等于没校验。
+          # VCODE 不能写成 ${{ env.VCODE }}——GITHUB_ENV 写入的值不会进入
+          # 表达式上下文，那样只会拿到空串；改用下面 shell 里的 $VCODE。
+          EXPECT_SIGNING: ${{ secrets.EXPECTED_SIGNER_SHA256 }}
+          REPO_BRANCH: ${{ env.REPO_BRANCH }}
         run: |
           set -e
-          APK=$(find build/outputs/apk/release -name "*.apk" | head -1)
+          # 必须排除未签名包：缺 KEYSTORE_PATH 时 AGP 会产出 *-unsigned.apk。
+          APK=$(find build/outputs/apk/release -name "*.apk" ! -name "*unsigned*" | head -1)
+          [ -n "$APK" ] || { echo "FAIL: 未找到已签名 APK"; exit 1; }
           echo "APK=$APK"
-          VCODE=$(git rev-list --count HEAD)
+          # VCODE 已在 Build APK 步骤算好并写进 GITHUB_ENV，此处直接复用。
+          # 各自重算会让索引版本号与 APK 实际版本号有机会不一致。
+          if [ -z "${VCODE:-}" ]; then
+            echo "FAIL: VCODE 未从 GITHUB_ENV 传入"
+            exit 1
+          fi
+          echo "复用 VCODE=$VCODE"
           REPO_BASE="https://raw.githubusercontent.com/${GITHUB_REPOSITORY}/${REPO_BRANCH}"
           python3 index-gen/gen_index.py \
             --apk "$APK" \
@@ -236,7 +299,7 @@ jobs:
             --icon icon-source.png \
             --out dist
           echo "---- 校验 index.pb ----"
-          python3 index-gen/decode_pb.py dist/index.pb
+          EXPECT_VCODE="$VCODE" python3 index-gen/decode_pb.py dist/index.pb
           echo "---- 校验图标 ----"
           python3 -c "from PIL import Image; im=Image.open('dist/icon/eu.kanade.tachiyomi.extension.zh.laimanhua.png'); print('icon size:', im.size)"
 

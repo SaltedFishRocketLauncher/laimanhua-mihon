@@ -80,6 +80,11 @@ $test = Join-Path $PSScriptRoot 'Regression.kt'
 $out = Join-Path ([IO.Path]::GetTempPath()) ("lmh-regression-" + [Guid]::NewGuid().ToString('N').Substring(0, 8))
 New-Item -ItemType Directory -Force -Path $out | Out-Null
 
+# 必须预置失败值：下面编译失败会 throw 跳过 $code 赋值，
+# 未初始化时 finally 之后的 exit $code 拿到 $null —— 进程静默退出 0，
+# CI 会把编译失败当成回归通过。
+$code = 1
+
 try {
     Write-Host "编译真实源码 + 桩 + 回归用例..."
     & $Java -Xmx2g -cp $compilerCp org.jetbrains.kotlin.cli.jvm.K2JVMCompiler `

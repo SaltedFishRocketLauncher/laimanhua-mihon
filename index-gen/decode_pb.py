@@ -1,5 +1,4 @@
 """解码生成的 index.pb，按 Mihon 的 NetworkExtensionStore 结构回读，验证编码正确。"""
-import json
 import sys
 
 
@@ -75,3 +74,40 @@ print('  source.id   :', src[1][0][1])
 print('  source.name :', s(src[2][0][1]))
 print('  source.lang :', s(src[3][0][1]))
 print('  source.home :', s(src[4][0][1]))
+
+# ---- 断言：只有打印、没有判断等于没校验 ----
+# 版本号或签名写错时，Mihon 会陷入「一直提示更新」或「拒绝覆盖安装」，
+# 而 CI 仍显示绿色。这里必须 fail-closed。
+import os
+
+failures = []
+
+want_vcode = os.environ.get('EXPECT_VCODE', '').strip()
+if want_vcode:
+    got = e[5][0][1]
+    if str(got) != want_vcode:
+        failures.append('versionCode=%s，期望 %s' % (got, want_vcode))
+
+want_sig = os.environ.get('EXPECT_SIGNING', '').strip().replace(':', '').lower()
+if want_sig:
+    got = s(top[3][0][1]).replace(':', '').lower()
+    if got != want_sig:
+        failures.append('signingKey=%s，期望 %s' % (got, want_sig))
+
+want_branch = os.environ.get('REPO_BRANCH', '').strip()
+if want_branch:
+    apk_url = s(res[1][0][1])
+    if '/%s/' % want_branch not in apk_url:
+        failures.append('apkUrl=%s 未指向 %s 分支' % (apk_url, want_branch))
+
+if len(exts) != 1:
+    failures.append('扩展条目数=%d，期望 1' % len(exts))
+
+if failures:
+    print()
+    for f in failures:
+        print('FAIL:', f)
+    sys.exit(1)
+
+print()
+print('OK: index.pb 校验通过')
