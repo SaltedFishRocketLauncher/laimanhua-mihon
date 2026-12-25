@@ -5,8 +5,9 @@ on:
     branches: [ main ]
   workflow_dispatch:
 
-permissions:
-  contents: write
+# 默认不给任何权限，由下面每个 job 按需声明。
+# 这个工作流持有签名能力，多余的权限等于扩大了可被利用的攻击面。
+permissions: {}
 
 env:
   STORE_NAME: LaiManHua
@@ -22,10 +23,13 @@ jobs:
   build:
     runs-on: ubuntu-latest
     timeout-minutes: 45
+    # 需要写权限：要把构建产物推送到 repo 分支
+    permissions:
+      contents: write
 
     steps:
       - name: Checkout
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           # 必须完整历史，否则 git rev-list --count HEAD 恒为 1，versionCode 不会递增
           fetch-depth: 0
@@ -80,13 +84,13 @@ jobs:
 
       - name: Set up JDK 17
         # v1~v4 已被官方标记弃用，README 建议直接升到 v6。
-        uses: actions/setup-java@v6
+        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6
         with:
           java-version: '17'
           distribution: 'temurin'
 
       - name: Set up Python
-        uses: actions/setup-python@v7
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
         with:
           python-version: '3.11'
 
@@ -94,7 +98,7 @@ jobs:
         run: pip install --quiet Pillow
 
       - name: Cache JVM regression toolchain
-        uses: actions/cache@v6
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: |
             ~/.cache/kotlinc
@@ -108,7 +112,7 @@ jobs:
       - name: Setup Gradle 8.2
         # 停在 v5：v6 把缓存功能抽成 gradle-actions-caching 专有组件（不再开源，
         # 升级即视为接受 Gradle 的 Terms of Use），与仓库的 MIT 许可不匹配。
-        uses: gradle/actions/setup-gradle@v5
+        uses: gradle/actions/setup-gradle@0723195856401067f7a2779048b490ace7a47d7c # v5
         with:
           gradle-version: '8.2'
 
@@ -265,7 +269,7 @@ jobs:
 
       - name: Upload APK artifact
         if: always()
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: laimanhua-apk
           path: build/outputs/apk/release/*.apk
@@ -273,8 +277,21 @@ jobs:
 
       - name: Upload build log
         if: always()
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: build-log
           path: build.log
           if-no-files-found: ignore
+
+      # 收尾必须删掉 keystore：runner 上不该留下私钥。
+      # 用 always() 保证构建失败、校验中止时同样清理，
+      # 否则失败的工作流会把私钥留在磁盘上，且这一步不会有任何报错提示。
+      - name: Remove signing keystore
+        if: always()
+        run: |
+          rm -f laimanhua.keystore
+          if [ -e laimanhua.keystore ]; then
+            echo "FAIL: keystore 未能删除"
+            exit 1
+          fi
+          echo "OK: keystore 已从 runner 删除"
