@@ -149,7 +149,7 @@ jobs:
           fi
           echo "VCODE=$VCODE"
           # 写进 GITHUB_OUTPUT 而不是 GITHUB_ENV：GITHUB_ENV 的值不会进入
-          # ${{ }} 表达式上下文，下游步骤用表达式取只会拿到空串。
+          # 表达式上下文，下游步骤用表达式取只会拿到空串。
           echo "vcode=$VCODE" >> "$GITHUB_OUTPUT"
           set +e
           ./gradlew assembleRelease --stacktrace \
