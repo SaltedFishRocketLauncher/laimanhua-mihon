@@ -45,7 +45,7 @@ pwsh tools/regression/run.ps1 -JdkPath "C:\path\to\jdk" -KotlinJar "C:\path\to\k
 
 ## 发布
 
-push 到 `main` 即触发 `.github/workflows/publish.yml`：站点哨兵 → JVM 回归 → 构建 APK → 校验清单 → 生成 `index.pb` → 发布到 `repo` 分支。
+push 到 `main` 即触发 `.github/workflows/publish.yml`：JVM 回归 → 构建 APK → 校验清单 → 生成 `index.pb` → 发布到 `repo` 分支。
 
 签名材料**只从仓库 Secrets 读取**（`KEYSTORE_BASE64` / `KEYSTORE_PASSWORD` / `KEY_ALIAS`），缺任何一个都直接失败，不存在任何回退：
 
