@@ -18,7 +18,7 @@ https://raw.githubusercontent.com/SaltedFishRocketLauncher/laimanhua-mihon/repo/
 回到 **浏览 → 扩展**，下拉刷新，找到「来漫画」安装。
 
 - 使用 `index.pb` 索引（Mihon 已不再支持旧的 `index.min.json` 商店 URL）。
-- 签名固定。**1.4.93 起更换了签名密钥**（旧密钥曾暴露在公开提交里），
+- 签名固定。**1.4.93 起更换了签名密钥**，
   因此升级到 1.4.93 及以上版本时，Mihon 会提示签名不一致、无法覆盖安装。
   此时请**先卸载旧版扩展再安装新版**。Mihon 的书库与阅读记录存在应用自己的数据库里，
   卸载扩展不会丢失书库。
